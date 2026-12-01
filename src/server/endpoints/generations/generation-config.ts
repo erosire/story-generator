@@ -284,14 +284,14 @@ export const useApiMethod: 'structure' | 'format' = 'structure';
 
 // List of possible clients
 export const CLIENTS = {
-    MIMO: STANDARD_CLIENT.clone({ model: 'vultr/mimo-2-6', sampling: DEFAULT_SAMPLING_PARAMS }),
+    // MIMO: STANDARD_CLIENT.clone({ model: 'vultr/mimo-2-6', sampling: DEFAULT_SAMPLING_PARAMS }),
     SAIL: STANDARD_CLIENT.clone({ model: 'sail/glm5', sampling: DEFAULT_SAMPLING_PARAMS }),
     BASALT: STANDARD_CLIENT.clone({ model: 'local/basalt', sampling: QWEN3_8_SAMPLING_PARAMS }),
-    VULTR: STANDARD_CLIENT.clone({ model: 'vultr/glm-5.3', sampling: DEFAULT_SAMPLING_PARAMS }),
+    // VULTR: STANDARD_CLIENT.clone({ model: 'vultr/glm-5.3', sampling: DEFAULT_SAMPLING_PARAMS }),
     MAKORA: STANDARD_CLIENT.clone({ model: 'makora/glm5-flash', sampling: DEFAULT_SAMPLING_PARAMS }),
     KIMI: STANDARD_CLIENT.clone({ model: 'sail/kimi3', sampling: DEFAULT_SAMPLING_PARAMS }),
     DS4: STANDARD_CLIENT.clone({ model: 'sail/ds4-flash', sampling: DEFAULT_SAMPLING_PARAMS }),
-    FLASH: STANDARD_CLIENT.clone({ model: 'vultr/glm-5.3-flash', sampling: DEFAULT_SAMPLING_PARAMS })
+    FLASH: STANDARD_CLIENT.clone({ model: 'vultr/ds4free', sampling: DEFAULT_SAMPLING_PARAMS })
 };
 
 /**
