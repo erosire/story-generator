@@ -923,7 +923,11 @@ export const reExpandChapter = async (options: {
             minWords: MIN_WORDS_PER_CHAPTER
         });
 
-        const generationTimeMs = Date.now() - expandStartMs;
+        // Clamp to >= 1ms: story-utils.ts uses generationTimeMs === 0 as the
+        // "streaming / not-yet-finalized" sentinel (rollback + completeness
+        // checks treat > 0 as finalized), so a sub-millisecond or mocked
+        // finish must still record a finalized duration.
+        const generationTimeMs = Math.max(1, Date.now() - expandStartMs);
 
         // Write the updated chapter files (md + json)
         writeChapterFiles({
@@ -1142,7 +1146,9 @@ const rewriteChapterBg = async (options: {
         minWords: MIN_WORDS_PER_CHAPTER
     });
 
-    const generationTimeMs = Date.now() - expandStartMs;
+    // Clamp to >= 1ms so a fast/mocked rewrite is never written with the
+    // generationTimeMs === 0 streaming sentinel (see story-utils.ts:116).
+    const generationTimeMs = Math.max(1, Date.now() - expandStartMs);
 
     // Write the updated chapter files (md + json) — single chapter, no chain.
     // IMPORTANT: Use originalRequest (the original expand request) instead of

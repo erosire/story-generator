@@ -60,22 +60,28 @@ describe('generationListClients', () => {
         expect(result.status).toBe(200);
         // Order is the object insertion order of CLIENTS — the UI preserves it.
         // 3235df7 "Upgraded Engines" rewrote the map (generation-config.ts:
-        // 283-291): SAIL / MAKORA / KIMI are new sail- and Makora-gateway
-        // entries, VULTR keeps its vultr/glm-5.3 model, DS4 and FLASH moved
-        // onto the sail gateway, and the retired KIMIK3 / KIMIK26 / MIMO26 /
-        // MERGE / PARTICLE / LIGHTNING / STRATA entries are gone. Earlier
-        // history still explains the surviving keys: 4a8a3f6 "Updated Merge"
-        // retired the MERGEK3 duplicate and renamed MERGEK26 to KIMIK26,
-        // GLM53 became VULTR (gateway-style naming), the SONNET/OPUS Lightning
-        // GPT entries were retired and SOL added — itself retired
-        // (lightning/gpt-6-sol left the registry) with DS4 taking its slot —
-        // and the retired Modal (GLM52), Makora, DeepSeek, Router (OpenRouter)
-        // and standalone Nvidia/Telnyx deployments were dropped from CLIENTS.
+        // 286-295); b55d8fa "Fixing Configuration" then re-enabled MIMO and
+        // e507e28 "Uplifted Comfy Dashboard" re-enabled VULTR, giving the 8
+        // gateway-routed entries asserted below. Earlier history still
+        // explains the surviving keys: MIMO routes vultr/mimo-2-6 through the
+        // VultrMimo26Client in the provider registry, SAIL / MAKORA / KIMI are
+        // sail- and Makora-gateway entries, VULTR keeps its vultr/glm-5.3
+        // model, DS4 moved onto the sail gateway, FLASH was retargeted in
+        // 8406d94 to 'vultr/ds4free' (VultrDS4FlashFreeClient), and the
+        // retired KIMIK3 / KIMIK26 / MIMO26 / MERGE / PARTICLE / LIGHTNING /
+        // STRATA entries are gone. 4a8a3f6 "Updated Merge" retired the MERGEK3
+        // duplicate and renamed MERGEK26 to KIMIK26, GLM53 became VULTR
+        // (gateway-style naming), the SONNET/OPUS Lightning GPT entries were
+        // retired and SOL added — itself retired (lightning/gpt-6-sol left the
+        // registry) with DS4 taking its slot — and the retired Modal (GLM52),
+        // Makora, DeepSeek, Router (OpenRouter) and standalone Nvidia/Telnyx
+        // deployments were dropped from CLIENTS.
         // Explicit literal, NOT Object.keys(CLIENTS): client ids are a server
         // deployment detail and this endpoint's whole contract is the exact id
         // set + order the UI dropdown renders, so deriving it from the subject
         // would make the assertion tautological.
         expect(result.response.clients).toEqual([
+            'MIMO',
             'SAIL',
             'BASALT',
             'VULTR',
@@ -103,12 +109,12 @@ describe('generationListClients', () => {
 
         expect(result.status).toBe(200);
         expect(Array.isArray(result.response.clients)).toBe(true);
-        // 7 selectable ids: SAIL, BASALT, VULTR, MAKORA, KIMI, DS4, FLASH
-        // (the 3235df7 "Upgraded Engines" map — the retired KIMIK3, KIMIK26,
-        // MIMO26, MERGE, PARTICLE, LIGHTNING and STRATA entries were dropped
-        // from CLIENTS, as were MODAL after the modal/glm-5.3 client was
-        // removed and the older Nvidia / Makora / DeepSeek / Telnyx / Router
-        // deployments).
-        expect(result.response.clients.length).toBe(7);
+        // 8 selectable ids: MIMO, SAIL, BASALT, VULTR, MAKORA, KIMI, DS4,
+        // FLASH (the 3235df7 map plus MIMO re-enabled in b55d8fa and VULTR in
+        // e507e28 — the retired KIMIK3, KIMIK26, MIMO26, MERGE, PARTICLE,
+        // LIGHTNING and STRATA entries were dropped from CLIENTS, as were
+        // MODAL after the modal/glm-5.3 client was removed and the older
+        // Nvidia / Makora / DeepSeek / Telnyx / Router deployments).
+        expect(result.response.clients.length).toBe(8);
     });
 });

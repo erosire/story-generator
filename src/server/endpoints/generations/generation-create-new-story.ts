@@ -834,7 +834,9 @@ const generateStory = async (options: {
             minWords: MIN_WORDS_PER_CHAPTER
         });
 
-        const generationTimeMs = Date.now() - expandStartMs;
+        // Clamp to >= 1ms so a fast/mocked expansion is never persisted with
+        // the generationTimeMs === 0 streaming sentinel (story-utils.ts:116).
+        const generationTimeMs = Math.max(1, Date.now() - expandStartMs);
 
         // Save chapter files (md + json)
         writeChapterFiles({
