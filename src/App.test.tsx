@@ -2492,13 +2492,13 @@ describe('StoryGeneratorApp', () => {
         });
 
         // FEEDBACK: the tooltip swaps to "Copied!" and the outline frame
-        // flashes accent (glyph color #7c8cff from styles/theme.ts; jsdom
-        // serializes the hex as its rgb() form)…
+        // flashes accent (glyph color #7c8cff from styles/theme.ts; happy-dom
+        // preserves the hex form)…
         await waitFor(() => {
             const copiedButton = screen.getByTestId('copy-plotpoints-button');
             expect(copiedButton.getAttribute('title')).toBe('Copied!');
-            expect(copiedButton.style.color).toBe('rgb(124, 140, 255)');
-            expect(copiedButton.style.borderColor).toBe('rgb(124, 140, 255)');
+            expect(copiedButton.style.color).toBe('#7c8cff');
+            expect(copiedButton.style.borderColor).toBe('#7c8cff');
         });
 
         // …reverts to the default title + frame after the ~1.6s flash delay
@@ -2509,7 +2509,7 @@ describe('StoryGeneratorApp', () => {
         });
         const revertedButton = screen.getByTestId('copy-plotpoints-button');
         expect(revertedButton.getAttribute('title')).toBe("Copy every chapter's plot points to the clipboard");
-        expect(revertedButton.style.color).toBe('rgb(240, 243, 255)');
+        expect(revertedButton.style.color).toBe('#f0f3ff');
         expect(revertedButton.style.borderColor).toBe('');
     });
 

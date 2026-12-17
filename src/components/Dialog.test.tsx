@@ -21,6 +21,7 @@
 import { render, screen, fireEvent } from '@testing-library/react';
 import { describe, it, expect, vi } from 'vitest';
 import { Dialog } from './Dialog';
+import { theme } from '../styles';
 
 describe('Dialog', () => {
     it('renders nothing while closed and the standard bands while open', () => {
@@ -79,8 +80,8 @@ describe('Dialog', () => {
         const btn = screen.getByTestId('del') as HTMLButtonElement;
         expect(btn.className).toContain('sg-dialog-confirm');
         expect(btn.className).toContain('sg-dialog-confirm-danger');
-        // jsdom serializes the theme.danger (#ff7583) fill as rgb(...).
-        expect(btn.style.backgroundColor).toBe('rgb(255, 117, 131)');
+        // happy-dom preserves the theme.danger (#ff7583) fill verbatim.
+        expect(btn.style.backgroundColor).toBe(theme.danger);
     });
 
     it('CancelButton carries the sg-hover hook class', () => {

@@ -391,4 +391,4 @@ Tests use `vitest` with mocked `fetch`. Key test files:
 - `src/api/storyboard.test.ts` — API client unit tests
 - `src/server/endpoints/generations/generation-list-stories.test.ts` — List handler (node env)
 - `src/server/endpoints/generations/generation-get-story-data.test.ts` — Get handler (node env)
-- `src/App.test.tsx` — Full integration tests (jsdom env)
+- `src/App.test.tsx` — Full integration tests (happy-dom env)
