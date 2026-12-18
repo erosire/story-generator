@@ -6,5 +6,7 @@ build
 keys
 coverage
 temporary/
+# Local agent scratch space — repo-root Temp/ (see AGENTS.md); disposable, never a deliverable
+Temp/
 .turbo
 storybook-static

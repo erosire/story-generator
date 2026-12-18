@@ -66,6 +66,7 @@ import {
     CLIENT,
     CLIENTS,
     DEFAULT_SAMPLING_PARAMS,
+    EXPANSION_ASSISTANT_PREFILL,
     QWEN3_8_SAMPLING_PARAMS,
     SOL_SAMPLING_PARAMS,
     parseClientId,
@@ -146,19 +147,21 @@ describe('generation sampling defaults', () => {
     it('attaches the defaults to every selectable story-generation client', () => {
         // 3235df7 "Upgraded Engines" replaced the CLIENTS map wholesale: the
         // retired KIMIK3 / KIMIK26 / MIMO26 / MERGE / PARTICLE / LIGHTNING /
-        // STRATA entries are gone and the registry is the 8 gateway-routed
-        // entries asserted below (generation-config.ts:286-295). Since then
-        // b55d8fa "Fixing Configuration" re-enabled MIMO (vultr/mimo-2-6 —
-        // VultrMimo26Client, packages/agentic/provider/src/registry.ts:119)
-        // and e507e28 "Uplifted Comfy Dashboard" re-enabled VULTR; 8406d94
-        // "Updated Knowledges Configuration" retargeted FLASH to
-        // 'vultr/ds4free' (VultrDS4FlashFreeClient, registry.ts:212). Clone
-        // order is the CLIENTS object-literal insertion order, so these
-        // nth-call assertions pin BOTH the model string and the map position
-        // — a dropped, renamed or reordered entry fails exactly the affected
+        // STRATA entries are gone and the registry is the 9 gateway-routed
+        // entries asserted below (generation-config.ts CLIENTS map,
+        // :301-323). Since then b55d8fa "Fixing Configuration" re-enabled
+        // MIMO (vultr/mimo-2-6 — VultrMimo26Client,
+        // packages/agentic/provider/src/registry.ts:119) and e507e28
+        // "Uplifted Comfy Dashboard" re-enabled VULTR; 8406d94 "Updated
+        // Knowledges Configuration" retargeted FLASH to 'vultr/ds4free'
+        // (VultrDS4FlashFreeClient, registry.ts:212); TOKEN
+        // ('token-router/glm5free') was appended last. Clone order is the
+        // CLIENTS object-literal insertion order, so these nth-call
+        // assertions pin BOTH the model string and the map position — a
+        // dropped, renamed or reordered entry fails exactly the affected
         // assertion instead of silently matching another call. Retarget a
         // model => update here (that is this test's whole purpose).
-        expect(mocks.STANDARD_CLIENT.clone).toHaveBeenCalledTimes(8);
+        expect(mocks.STANDARD_CLIENT.clone).toHaveBeenCalledTimes(9);
         expect(mocks.STANDARD_CLIENT.clone).toHaveBeenNthCalledWith(1, {
             // MIMO re-enabled in b55d8fa; routes MiMo-2.6 through the vultr
             // gateway (VultrMimo26Client id 'vultr/mimo-2-6').
@@ -213,6 +216,14 @@ describe('generation sampling defaults', () => {
             model: 'vultr/ds4free',
             sampling: DEFAULT_SAMPLING_PARAMS
         });
+        expect(mocks.STANDARD_CLIENT.clone).toHaveBeenNthCalledWith(9, {
+            // TOKEN appended last: Token Router's GLM-5 flash FREE tier —
+            // 'token-router/glm5free' (upstream z-ai/glm-5.3-flash-free, zero
+            // pricing), a Rust-provider config-only row (no TypeScript
+            // client); the plain defaults apply.
+            model: 'token-router/glm5free',
+            sampling: DEFAULT_SAMPLING_PARAMS
+        });
         // Explicit literal, NOT Object.keys(CLIENTS): this key set is the
         // wire contract of GET /v1/storyboard/clients (generation-list-clients
         // .ts), so it is pinned as written — deriving it from the subject
@@ -225,7 +236,8 @@ describe('generation sampling defaults', () => {
             'MAKORA',
             'KIMI',
             'DS4',
-            'FLASH'
+            'FLASH',
+            'TOKEN'
         ]);
     });
 
@@ -245,6 +257,7 @@ describe('generation sampling defaults', () => {
         expect(resolveClient('KIMI')).toBe(mocks.STANDARD_CLIENT);
         expect(resolveClient('DS4')).toBe(mocks.STANDARD_CLIENT);
         expect(resolveClient('FLASH')).toBe(mocks.STANDARD_CLIENT);
+        expect(resolveClient('TOKEN')).toBe(mocks.STANDARD_CLIENT);
     });
 
     it('falls back to the default client (CLIENT = CLIENTS.BASALT) for absent or unknown ids', () => {
@@ -267,6 +280,17 @@ describe('generation sampling defaults', () => {
         // would return Object.prototype.toString.
         expect(resolveClient('toString')).toBe(CLIENT);
         expect(resolveClient('constructor')).toBe(CLIENT);
+    });
+});
+
+describe('EXPANSION_ASSISTANT_PREFILL', () => {
+    it('is exactly "Chapter " — one trailing space, no number, no title', () => {
+        // Prefix-completion contract pinned against the REAL (unmocked) config:
+        // the literal is mirrored in story-utils.test.ts's generation-config
+        // mock, where expandChapter's assistantPrefill passthrough is asserted
+        // against the same literal. The trailing space is load-bearing —
+        // 'Chapter' alone would run the prefill into the model's next token.
+        expect(EXPANSION_ASSISTANT_PREFILL).toBe('Chapter ');
     });
 });
 
@@ -329,6 +353,7 @@ describe('parseClientId', () => {
         expect(parseClientId('KIMI')).toEqual({ clientId: 'KIMI' });
         expect(parseClientId('DS4')).toEqual({ clientId: 'DS4' });
         expect(parseClientId('FLASH')).toEqual({ clientId: 'FLASH' });
+        expect(parseClientId('TOKEN')).toEqual({ clientId: 'TOKEN' });
     });
 
     it('rejects non-string clientId values with the type error', () => {
@@ -341,10 +366,11 @@ describe('parseClientId', () => {
 
     it('rejects unknown clientId values, listing every available client', () => {
         // The available-client list is Object.keys(CLIENTS) in insertion order
-        // (generation-config.ts:286-295; MIMO re-enabled in b55d8fa, VULTR in
-        // e507e28) — pinned as an explicit literal, the same contract
+        // (generation-config.ts CLIENTS map, :301-323 — MIMO re-enabled in
+        // b55d8fa, VULTR in e507e28, TOKEN 'token-router/glm5free' appended
+        // last) — pinned as an explicit literal, the same contract
         // GET /v1/storyboard/clients returns.
-        const AVAILABLE = 'MIMO, SAIL, BASALT, VULTR, MAKORA, KIMI, DS4, FLASH';
+        const AVAILABLE = 'MIMO, SAIL, BASALT, VULTR, MAKORA, KIMI, DS4, FLASH, TOKEN';
         expect(parseClientId('Nope')).toEqual({
             clientId: undefined,
             error: `Unknown clientId 'Nope'. Available clients: ${AVAILABLE}`

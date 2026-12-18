@@ -92,6 +92,21 @@ export const TARGET_WORD_COUNT_PROMPT = 6000;
 /** Minimum plotpoints per chapter requested in the plot outline prompt. */
 export const MIN_PLOTPOINTS_PER_CHAPTER = 10;
 
+/**
+ * Assistant prefill for EVERY chapter expansion call (expandChapter in
+ * story-utils.ts → structure()/format() assistantPrefill).
+ *
+ * Prefix-completion technique: the prefill is sent as the FINAL message of
+ * the request — a fake, truncated assistant response `{ role: 'assistant',
+ * content: 'Chapter ' }`. The model CONTINUES that turn instead of starting
+ * its own, so the generated response begins with the prefill verbatim and
+ * completes the rest of the chapter itself.
+ *
+ * Deliberately JUST 'Chapter ' (one trailing space) — no chapter number and
+ * no title: the title is left entirely to the model.
+ */
+export const EXPANSION_ASSISTANT_PREFILL = 'Chapter ';
+
 // ---------------------------------------------------------------------------
 // Validation
 // ---------------------------------------------------------------------------
@@ -291,7 +306,20 @@ export const CLIENTS = {
     MAKORA: STANDARD_CLIENT.clone({ model: 'makora/glm5-flash', sampling: DEFAULT_SAMPLING_PARAMS }),
     KIMI: STANDARD_CLIENT.clone({ model: 'sail/kimi3', sampling: DEFAULT_SAMPLING_PARAMS }),
     DS4: STANDARD_CLIENT.clone({ model: 'sail/ds4-flash', sampling: DEFAULT_SAMPLING_PARAMS }),
-    FLASH: STANDARD_CLIENT.clone({ model: 'vultr/ds4free', sampling: DEFAULT_SAMPLING_PARAMS })
+    FLASH: STANDARD_CLIENT.clone({ model: 'vultr/ds4free', sampling: DEFAULT_SAMPLING_PARAMS }),
+    // Token Router's GLM-5 flash FREE tier: id 'token-router/glm5free' from the
+    // Rust provider row packages/typecrate/provider/config/provider/token-router/
+    // token-router-glm5free.json — upstream model z-ai/glm-5.3-flash-free, zero
+    // pricing (input/cache_read/output all 0). The id must match the registry
+    // row's "id" verbatim (registry lookup is `client.id === model`, e.g.
+    // packages/typecrate/provider/src/registry.rs Registry::find); there is NO
+    // bare 'token/' prefix and no TypeScript client for this row — it is a
+    // Rust-provider config-only row, which is fine here because this config's
+    // STANDARD_CLIENT dials the Rust provider at localhost:LOCAL_AREA_NETWORK_
+    // PROVIDER_PORT (8800), the deployment that carries the glm5free row. The
+    // paid token-router flash (token-router/glm-5.3-flash) is NOT this entry —
+    // the ask is the free tier.
+    TOKEN: STANDARD_CLIENT.clone({ model: 'token-router/glm5free', sampling: DEFAULT_SAMPLING_PARAMS })
 };
 
 /**
