@@ -55,8 +55,8 @@ const TEXT_BY_VARIANT = {
 export type BadgeVariant = keyof typeof EDGE_BY_VARIANT;
 
 // Chip frame — merged static base (see file header note for why this is not
-// a styled() piece). Height pinned to 20px so text glyph sizes (⏳ renders
-// larger in system emoji fonts) can never stretch a chip row.
+// a styled() piece). Height pinned to 20px so glyph content (the processing
+// chip's icon) can never stretch a chip row.
 const BADGE_FRAME: React.CSSProperties = {
     display: 'inline-flex',
     alignItems: 'center',
@@ -87,7 +87,7 @@ export type BadgeProps = {
 
 // Flat badge chip. Usage:
 //   <Badge variant="accent">5ch</Badge>
-//   <Badge variant="neutral"><span className="sg-spinner" /> ⏳</Badge>
+//   <Badge variant="neutral"><span className="sg-spinner" /><HourglassIcon size={13} /></Badge>
 // Consumer `style` overrides merge ON TOP of the frame (never replaces it).
 export const Badge: React.FC<BadgeProps> = ({ variant = 'neutral', elevated, children, style, ...rest }) => (
     <span

@@ -6,7 +6,7 @@
 // the status badges (chapter count, processing indicator):
 //
 //     [Story title]              [x]
-//     [Icon] [Chapters] [⏳]
+//     [Icon] [Chapters] [hourglass]
 //
 // Clicking the tile body selects it (store.selected = entry) so the content
 // area displays that story; clicking the "x" permanently deletes that story
@@ -82,17 +82,17 @@
 //   entry.serverProcessing (the server job registry's per-story flag from the
 //   list response — covers jobs started by OTHER sessions/devices, including
 //   chapter expansions/rewrites which never set isProcessing). The animation
-//   itself is two flat-design pieces: an .sg-spinner ring inside the ⏳ badge
-//   chip, and a .sg-story-processing surface pulse on the tile (styles/global.ts).
+//   itself is two flat-design pieces: an .sg-spinner ring inside the hourglass
+//   badge chip, and a .sg-story-processing surface pulse on the tile (styles/global.ts).
 //
 // BADGE REWORK (flat redesign): the tile status chips + the header job-count
 // chip now use the modular <Badge> component — flat SQUARE chips (radiusSm)
 // with a 2px status rail on the left edge replacing the old 999px pill
 // (components/Badge.tsx). Neutral chips mark counts; accent chips mark
 // activity (processing / job count) so the "active" family still reads
-// brighter on the selected tile. The processing badge text is still the
-//   literal ⏳ so the test that asserts `not.toContain('⏳')` after polling
-//   completes keeps working (App.test.tsx:960).
+// brighter on the selected tile. The processing badge content is the
+//   HourglassIcon from @rightless/icons (the literal ⏳ stand-in retired);
+//   the App tests pin it through `svg[data-icon="hourglass"]`.
 //
 // Moved from the old src/components/sections/SectionStoryTabs.tsx — this is a
 // feature (owns the sort/filter/refresh business logic + store access).
@@ -112,7 +112,8 @@ import React from 'react';
 //                    only while the server is reachable
 //   warning / info — the warning + informational chip prefixes (replacing the
 //                    ⚠ / ⓘ text glyphs)
-import { CloseIcon, DownloadIcon, SyncOffIcon, CloudOffIcon, WarningIcon, InfoIcon } from '@rightless/icons';
+//   hourglass      — the processing badge glyph (replacing the ⏳ text glyph)
+import { CloseIcon, DownloadIcon, SyncOffIcon, CloudOffIcon, WarningIcon, InfoIcon, HourglassIcon } from '@rightless/icons';
 import { TextField, IconButton, ButtonBase } from '@mui/material';
 import { styled, theme } from '../styles';
 import { useStoryStore } from '../context';
@@ -727,11 +728,13 @@ export const StorySidebar: React.FC = React.memo(() => {
                 // serverProcessing (the server's job-registry flag, which
                 // also covers jobs started by other sessions/devices).
                 const isProcessing = entry.isProcessing || entry.serverProcessing === true;
-                // Processing badge content is the literal ⏳ — kept so the test
-                // asserting `not.toContain('⏳')` after polling completes passes.
-                // The animated sg-spinner ring sits inside the same chip and
+                // Processing badge content is the HourglassIcon (the literal ⏳
+                // stand-in retired to @rightless/icons); the gate is the combined
+                // processing state. The App tests pin the badge through
+                // `svg[data-icon="hourglass"]`, never through text content. The
+                // animated sg-spinner ring sits inside the same chip and
                 // contributes no text content.
-                const processingBadge = isProcessing ? '⏳' : '';
+                const processingBadge = isProcessing;
                 // Cached-locally state — THREE states (see resolveCacheState
                 // above the component): 'saved' (disk icon), 'not-cached'
                 // (cloud-off icon), 'write-failed' (warning save-off icon).
@@ -857,7 +860,7 @@ export const StorySidebar: React.FC = React.memo(() => {
                                     {processingBadge && (
                                         <Badge variant="accent" elevated>
                                             {isProcessing && <span className="sg-spinner" aria-hidden="true" />}
-                                            {processingBadge}
+                                            <HourglassIcon size={13} style={{ display: 'block' }} />
                                         </Badge>
                                     )}
                                 </StoryTileMeta>
@@ -873,7 +876,7 @@ export const StorySidebar: React.FC = React.memo(() => {
                                     {processingBadge && (
                                         <Badge variant="neutral">
                                             {isProcessing && <span className="sg-spinner" aria-hidden="true" />}
-                                            {processingBadge}
+                                            <HourglassIcon size={13} style={{ display: 'block' }} />
                                         </Badge>
                                     )}
                                 </StoryTileMeta>

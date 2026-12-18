@@ -1028,7 +1028,7 @@ describe('StoryGeneratorApp', () => {
         // After two stable polls, isProcessing flips false so the badge stops.
         await waitFor(() => {
             const tab = screen.getByTestId('story-tab-remote-uuid-1');
-            expect(tab.textContent).not.toContain('⏳');
+            expect(tab.querySelector('svg[data-icon="hourglass"]')).toBeNull();
         });
     });
 
@@ -1341,7 +1341,7 @@ describe('StoryGeneratorApp', () => {
         // purely from the server's registry flag.
         await waitFor(() => {
             const tab = screen.getByTestId('story-tab-bg-job-uuid');
-            expect(tab.textContent).toContain('⏳');
+            expect(tab.querySelector('svg[data-icon="hourglass"]')).not.toBeNull();
             expect(tab.querySelector('.sg-spinner')).not.toBeNull();
             expect(tab.className).toContain('sg-story-processing');
         });
@@ -1377,11 +1377,11 @@ describe('StoryGeneratorApp', () => {
                 vi.advanceTimersByTime(5_000);
             });
             // After the sync the tile's animation stops: badge, spinner
-            // ring, and pulse class are all gone (the ⏳ absence keeps the
-            // App.test.tsx:960 contract).
+            // ring, and pulse class are all gone (the hourglass icon's
+            // absence keeps the badge-stops contract).
             const tab = screen.getByTestId('story-tab-bg-job-uuid');
             animationStopped =
-                !tab.textContent!.includes('⏳') &&
+                tab.querySelector('svg[data-icon="hourglass"]') === null &&
                 tab.querySelector('.sg-spinner') === null &&
                 !tab.className.includes('sg-story-processing');
         }
@@ -1698,7 +1698,7 @@ describe('StoryGeneratorApp', () => {
         // retired by the merge — serverProcessing directly, isProcessing via
         // the registry-authoritative retirement).
         await waitFor(() => {
-            expect(screen.getByTestId('story-tab-seed-active-1').textContent).not.toContain('⏳');
+            expect(screen.getByTestId('story-tab-seed-active-1').querySelector('svg[data-icon="hourglass"]')).toBeNull();
         });
 
         // Allow any single in-flight round (started before the flag drop) to
@@ -3042,7 +3042,7 @@ describe('StoryGeneratorApp', () => {
         // Quiet polling: the cache-only story shows NO processing badge while
         // its (permanently 404-ing) server check repeats in the background.
         await waitFor(() => {
-            expect(screen.getByTestId('story-tab-local-only-1').textContent).not.toContain('⏳');
+            expect(screen.getByTestId('story-tab-local-only-1').querySelector('svg[data-icon="hourglass"]')).toBeNull();
         });
     });
 
