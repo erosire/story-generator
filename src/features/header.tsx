@@ -115,8 +115,8 @@ export const HeaderControls: React.FC<{
 
     // ── LLM client options ────────────────────────────────────────────────
     // Fetch the selectable client ids from GET /v1/storyboard/clients on
-    // mount so the dropdown mirrors the deployment's CLIENTS map (see
-    // generation-config.ts / generation-list-clients.ts).
+    // mount so the dropdown mirrors the deployment's provider-fetched model
+    // id list (see generation-config.ts ensureClients / generation-list-clients.ts).
     //
     // RETRIES on failure (every CLIENTS_FETCH_RETRY_MS, up to
     // CLIENTS_FETCH_MAX_ATTEMPTS): the most common failure is a STALE server

@@ -82,6 +82,10 @@ vi.mock('./generation-config', () => {
         DATABASE_BASE_DIR: 'storyboard',
         CLIENT: mockClient,
         CLIENTS: clients,
+        // Production populateClients() is fetch-driven; the mocked module has
+        // no provider to dial, so the handler's pre-validation await resolves
+        // instantly against the test-only CLIENTS set above.
+        ensureClients: vi.fn(async () => undefined),
         // Faithful re-implementation of the production parseClientId contract
         // (generation-config.ts) against the test-only CLIENTS set, so the
         // endpoint validation is exercised end-to-end even though the real

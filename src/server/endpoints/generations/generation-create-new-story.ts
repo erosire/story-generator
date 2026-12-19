@@ -5,6 +5,7 @@ import { type TSchema, Type } from '@sinclair/typebox';
 import { arrayEachAsync, jsonComplete } from '@presource/core';
 import {
     DATABASE_BASE_DIR,
+    ensureClients,
     MAX_PLOT_ATTEMPTS,
     MAX_STALL_RETRIES,
     MIN_PLOTPOINTS_PER_CHAPTER,
@@ -889,6 +890,11 @@ export const generationCreateNewStory = asHandlerMethod(async (_, parameters, va
     // is legal (generation falls back to the default client in resolveClient).
     // The value is never stored — it only selects the client for this request
     // and every per-chapter attempt of its background generation.
+    // ensureClients() first: CLIENTS is keyed by the provider's CURRENT model
+    // ids (generation-config.ts), so validation must see the fetched list —
+    // cached promise, one fetch per process; on provider failure the map
+    // stays at the static 'local/basalt' default and validation still runs.
+    await ensureClients();
     const clientIdCheck = parseClientId(body.clientId);
     if (clientIdCheck.error) {
         return {

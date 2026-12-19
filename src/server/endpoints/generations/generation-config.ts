@@ -2,9 +2,13 @@
 // Generation Config — single source of truth for all story generation settings.
 //
 // Every tunable value used by generation-create-new-story.ts lives here.
-// To change model, prompts, timeouts, retries, or path layout, modify
-// this file only. The base standard gateway client (STANDARD_CLIENT below)
-// is a local copy of runtime/secret/private/telnyx.ts — keep the two in sync.
+// To change prompts, timeouts, retries, or path layout, modify this file.
+// The selectable MODEL LIST is dynamic: ensureClients() fetches the ids from
+// the provider's GET /providers/private/v1/models and builds one client per
+// id (keys = model ids verbatim). No hardcoded model list remains in this
+// file — retiring/adding a model is a provider-deployment change, not a code
+// change. Sampling params are an id-keyed CONVENTION map (see
+// samplingParamsForModelId), not derivable from the API.
 // ---------------------------------------------------------------------------
 
 // ---------------------------------------------------------------------------
@@ -12,21 +16,15 @@
 // ---------------------------------------------------------------------------
 
 // Type-only import: every selectable client is a SimpleClient instance
-// (simpleClient() in @agentic/harness), used to widen CLIENTS for the
-// request-driven string indexing in resolveClient().
+// (simpleClient() in @agentic/harness), used to type the dynamic CLIENTS map
+// for the request-driven string indexing in resolveClient().
 import type { SimpleClient } from '@agentic/harness';
 // simpleClient/simpleConfig build the LOCAL standard gateway client below
-// (STANDARD_CLIENT — a copy of runtime/secret/private/telnyx.ts's shared
-// TELNYX_CLIENT). The shared TELNYX_CLIENT import from
-// '@runtime/secret/private/telnyx' was removed because nothing dedicated to
-// that client is consumed here — every CLIENTS entry model-configures on the
-// fly via .clone({ model, sampling }) — so the construction was copied into
-// this file (see that section). BASALT is likewise cloned from STANDARD_CLIENT
-// with model 'local/basalt' (the same endpoint the
-// runtime local/qwen3_8.ts client used), so NO '@runtime/secret/private'
-// import remains in this file. Its 'local/strata' sibling was retired by
-// 3235df7 "Upgraded Engines" — 'STRATA' is therefore an UNKNOWN clientId now
-// and parseClientId() rejects it (see the CLIENTS map below).
+// (STANDARD_CLIENT). Every CLIENTS entry — including the statically built
+// default CLIENT ('local/basalt') — is a .clone({ model, sampling }) of it,
+// so no '@runtime/secret/private*' client is imported here (the former
+// telnyx.ts source of this construction was DELETED; this file is the only
+// copy now).
 import { simpleClient, simpleConfig } from '@agentic/harness';
 // 429 rate-limit retry pause for the local standard copy (see status handler).
 // objectFilter builds the SOL sampling variant below (drops the top_p key
@@ -35,7 +33,9 @@ import { objectFilter, scriptPause } from '@presource/core';
 // Standalone replacement for the monorepo's @config/environment package
 // (same constant names). LOCAL_AREA_NETWORK_PROVIDER_PORT is the deployed
 // Rust provider's port (8800); the TypeScript provider's own 6660 listener
-// lives in @agentic/provider and is not consumed here.
+// lives in @agentic/provider and is not consumed here. The SAME constant
+// builds both the client endpoint below and the model-list fetch URL in
+// ensureClients() — one provider, one port.
 import { LOCAL_AREA_NETWORK_PROVIDER_PORT } from '../../../config';
 
 /** First user message seeded into the conversation history. */
@@ -158,17 +158,19 @@ export const DATABASE_BASE_DIR = 'storyboard';
 // SGLang-compatible defaults for the GLM-5.3 API. These values are attached to
 // every story-generation client so plotpoint, validation, chapter expansion,
 // retry, fork, and rewrite requests all use the same sampling behavior.
-// EXCEPTION: the SOL entry (lightning/gpt-6-sol) clones with
-// SOL_SAMPLING_PARAMS below instead — the gpt-6.1-sol Responses model rejects
-// `top_p`, so that entry drops the key (see SOL_SAMPLING_PARAMS).
+// Per-entry selection is an id-keyed CONVENTION (samplingParamsForModelId in
+// the CLIENTS section): ids starting 'local/' clone with QWEN3_8_SAMPLING_PARAMS
+// (ninfer family), the exact id 'token/sol' clones with
+// SOL_SAMPLING_PARAMS (Responses-family model rejects `top_p`), and every
+// other fetched id clones with these plain defaults.
 // `max_tokens: 32768` is the explicit completion limit for EVERY story client:
 // EXPAND_TIMEOUT_MS (15 min) + TARGET_WORD_COUNT_PROMPT (6000 words) mean a
 // single chapter easily exceeds backends' own default completion caps (e.g.
 // SGLang /v1/chat/completions defaults to 32/64k only when left unset, and
-// Telnyx caps at provider defaults), causing silent mid-chapter truncation
-// that the expandChapter loop mistakes for a stalled/short response. Setting
-// it here means every selectable client in CLIENTS inherits it via the clone
-// sampling override — no per-call body needs to repeat it.
+// hosted gateways cap at provider defaults), causing silent mid-chapter
+// truncation that the expandChapter loop mistakes for a stalled/short response.
+// Setting it here means every client ensureClients() builds inherits it via
+// the clone sampling override — no per-call body needs to repeat it.
 export const DEFAULT_SAMPLING_PARAMS = {
     temperature: 1.0,
     top_p: 0.95,
@@ -196,7 +198,8 @@ export const DEFAULT_SAMPLING_PARAMS = {
     repetition_penalty: 1.0
 } as const;
 
-// Qwen3_8 runs on a ninfer backend whose OpenAI-compatible endpoint validates
+// The local/ family (every id starting 'local/' — basalt, qwen, muse, ...)
+// runs on ninfer backends whose OpenAI-compatible endpoint validates
 // top_k >= 0 and rejects the -1 sentinel with HTTP 400 ("top_k must be
 // nonnegative"). Use 0 instead — vLLM semantics define top_k = 0 as "consider
 // all tokens" ("Set to 0 (or -1) to consider all tokens" in vllm/
@@ -207,10 +210,10 @@ export const QWEN3_8_SAMPLING_PARAMS = {
     top_k: 0
 };
 
-// Sol (lightning/gpt-6-sol → Lightning's gpt-6.1-sol) is a Responses-API
-// reasoning model in the GPT-5 family, and that family rejects `top_p` with
-// "Unsupported parameter: 'top_p' is not supported with this model." — the
-// production failure that motivated this variant. The Lightning transport
+// Sol ('token/sol') is a Responses-API reasoning model in the GPT-5
+// family, and that family rejects `top_p` with "Unsupported parameter: 'top_p'
+// is not supported with this model." — the production failure that motivated
+// this variant. The Lightning transport
 // (packages/agentic/provider/src/lightning/lightning-client.ts,
 // toLightningResponseRequest, lines 179-210) forwards ONLY temperature,
 // top_p and max_tokens (→ max_output_tokens; plus reasoning_effort →
@@ -229,20 +232,18 @@ export const QWEN3_8_SAMPLING_PARAMS = {
 export const SOL_SAMPLING_PARAMS = objectFilter(DEFAULT_SAMPLING_PARAMS, ({ key }) => key !== 'top_p');
 
 // ---------------------------------------------------------------------------
-// Standard Gateway Client (local copy)
+// Standard Gateway Client (single source of truth)
 // ---------------------------------------------------------------------------
 
-// Local copy of the shared Telnyx gateway client (runtime/secret/private/
-// telnyx.ts), renamed STANDARD_CLIENT: the construction is gateway-agnostic
-// (model string, endpoint, sampling are all supplied per CLIENTS entry on the
-// fly), so nothing about it is Telnyx-dedicated and the name should not
-// advertise a provider that this config no longer imports from. Nothing
-// dedicated to that client is consumed by this config — every CLIENTS entry
-// below only calls .clone({ model, sampling }) and model-configures on the
-// fly — so the construction lives here and the '@runtime/secret/private/
-// telnyx' import is gone. Keep this copy in sync with runtime/secret/private/
-// telnyx.ts if the gateway endpoint or status handling changes there
-// (mirrored assertions live in generation-config.test.ts).
+// The ONE simpleClient construction every selectable client derives from.
+// The former shared source (runtime/secret/private/telnyx.ts) was DELETED —
+// this file is the only copy, so there is nothing to keep in sync. The
+// construction is gateway-agnostic: the model string, endpoint and sampling
+// are all supplied per client via .clone({ model, sampling }) in
+// samplingParamsForModelId-driven builds (CLIENT below + ensureClients), so
+// the base model string here is never sent as-is — it is only a valid
+// placeholder that must not name a dead vendor. 'local/basalt' is the live
+// default (the statically built CLIENT clones this very model).
 //
 // HOST = 'localhost' (deliberately NOT LOCAL_AREA_NETWORK_HOST_NAME): this
 // endpoint is dialled by the SERVER layer — the underload service running the
@@ -256,7 +257,7 @@ export const SOL_SAMPLING_PARAMS = objectFilter(DEFAULT_SAMPLING_PARAMS, ({ key 
 // The port comes from this distribution's own src/config.ts — the
 // standalone replacement for the monorepo's @config/environment package.
 const STANDARD_CLIENT = simpleClient({
-    model: 'telnyx/glm-5.3-flash',
+    model: 'local/basalt',
     config: simpleConfig({
         endpoints: {
             Standard: `http://localhost:${LOCAL_AREA_NETWORK_PROVIDER_PORT}/providers/private/v1`
@@ -297,45 +298,97 @@ const STANDARD_CLIENT = simpleClient({
  */
 export const useApiMethod: 'structure' | 'format' = 'structure';
 
-// List of possible clients
-export const CLIENTS = {
-    MIMO: STANDARD_CLIENT.clone({ model: 'vultr/mimo-2-6', sampling: DEFAULT_SAMPLING_PARAMS }),
-    SAIL: STANDARD_CLIENT.clone({ model: 'sail/glm5', sampling: DEFAULT_SAMPLING_PARAMS }),
-    BASALT: STANDARD_CLIENT.clone({ model: 'local/basalt', sampling: QWEN3_8_SAMPLING_PARAMS }),
-    VULTR: STANDARD_CLIENT.clone({ model: 'vultr/glm-5.3', sampling: DEFAULT_SAMPLING_PARAMS }),
-    MAKORA: STANDARD_CLIENT.clone({ model: 'makora/glm5-flash', sampling: DEFAULT_SAMPLING_PARAMS }),
-    KIMI: STANDARD_CLIENT.clone({ model: 'sail/kimi3', sampling: DEFAULT_SAMPLING_PARAMS }),
-    DS4: STANDARD_CLIENT.clone({ model: 'sail/ds4-flash', sampling: DEFAULT_SAMPLING_PARAMS }),
-    FLASH: STANDARD_CLIENT.clone({ model: 'vultr/ds4free', sampling: DEFAULT_SAMPLING_PARAMS }),
-    // Token Router's GLM-5 flash FREE tier: id 'token-router/glm5free' from the
-    // Rust provider row packages/typecrate/provider/config/provider/token-router/
-    // token-router-glm5free.json — upstream model z-ai/glm-5.3-flash-free, zero
-    // pricing (input/cache_read/output all 0). The id must match the registry
-    // row's "id" verbatim (registry lookup is `client.id === model`, e.g.
-    // packages/typecrate/provider/src/registry.rs Registry::find); there is NO
-    // bare 'token/' prefix and no TypeScript client for this row — it is a
-    // Rust-provider config-only row, which is fine here because this config's
-    // STANDARD_CLIENT dials the Rust provider at localhost:LOCAL_AREA_NETWORK_
-    // PROVIDER_PORT (8800), the deployment that carries the glm5free row. The
-    // paid token-router flash (token-router/glm-5.3-flash) is NOT this entry —
-    // the ask is the free tier.
-    TOKEN: STANDARD_CLIENT.clone({ model: 'token-router/glm5free', sampling: DEFAULT_SAMPLING_PARAMS })
+// ---------------------------------------------------------------------------
+// Selectable Clients — dynamic, fetched from the provider's model list
+// ---------------------------------------------------------------------------
+
+// The statically built default: key AND model id 'local/basalt'. Built at
+// module load from STANDARD_CLIENT (network-free clone), so resolveClient
+// always has a valid default even before ensureClients() runs.
+const DEFAULT_CLIENT_MODEL_ID = 'local/basalt';
+
+/**
+ * Sampling convention for one fetched model id. The /v1/models API reports
+ * NO sampling hints, so this is a deployment convention keyed on the id:
+ *   - ids starting 'local/'    -> ninfer-family pool (top_k 0; ninfer rejects -1)
+ *   - exact 'token/sol' -> Responses-family GPT-5-like (rejects top_p)
+ *   - everything else          -> SGLang-family plain defaults
+ */
+const samplingParamsForModelId = (modelId: string) => {
+    if (modelId.startsWith('local/')) return QWEN3_8_SAMPLING_PARAMS;
+    if (modelId === 'token/sol') return SOL_SAMPLING_PARAMS;
+    return DEFAULT_SAMPLING_PARAMS;
+};
+
+export const CLIENT = STANDARD_CLIENT.clone({
+    model: DEFAULT_CLIENT_MODEL_ID,
+    sampling: samplingParamsForModelId(DEFAULT_CLIENT_MODEL_ID)
+});
+
+/**
+ * The selectable client map — KEYED BY MODEL ID VERBATIM ('local/basalt',
+ * 'token/sol', ...). Starts with ONLY the static default so an
+ * absent/unknown clientId can never crash before (or without) population;
+ * ensureClients() appends one .clone() per fetched id in the provider's
+ * response order (serve.rs lists discoverable rows alphabetically by id).
+ */
+export const CLIENTS: Record<string, SimpleClient> = {
+    [DEFAULT_CLIENT_MODEL_ID]: CLIENT
 };
 
 /**
- * The default story-generation client, used when a request does not specify a
- * clientId. Kept for backward compatibility with code/tests that import CLIENT
- * directly — treat resolveClient() as the canonical selector.
- *
- * BASALT is the local/basalt entry (see the CLIENTS map above) and the client
- * the 3235df7 "Upgraded Engines" retarget made the default; the UI pins the
- * same id as DEFAULT_CLIENT_ID (src/context/store.tsx) so a fresh UI and
- * a server-only fallback can never disagree on which model writes a story.
- * The 'local/strata' entry this used to name no longer exists in CLIENTS, so
- * 'STRATA' is now an unknown clientId — DEFAULT_CLIENT_ID moved to 'BASALT' in
- * lockstep, otherwise every default-client payload would 400.
+ * Fetch the provider's discoverable model rows and build one client per id.
+ * Endpoint shape (packages/typecrate/provider serve.rs): { object: 'list',
+ * data: [{ id, object, created, owned_by, context_length }] } — only `id` is
+ * consumed. Degrade-on-failure contract: a rejected fetch, a non-ok status or
+ * an empty/absent data array all leave CLIENTS at its static single-entry
+ * fallback ('local/basalt') — the default client still resolves and
+ * GET /v1/storyboard/clients returns exactly that one id. Rows without a
+ * non-empty string id are skipped; ids already present (the default, or a
+ * duplicate row) are NOT re-cloned, keeping CLIENTS[DEFAULT] === CLIENT.
  */
-export const CLIENT = CLIENTS.BASALT;
+const populateClients = async (): Promise<void> => {
+    try {
+        const response = await fetch(`http://localhost:${LOCAL_AREA_NETWORK_PROVIDER_PORT}/providers/private/v1/models`);
+        if (!response.ok) return;
+        const payload = (await response.json()) as { data?: unknown };
+        const rows: unknown[] = Array.isArray(payload?.data) ? payload.data : [];
+        for (const row of rows) {
+            const modelId = (row as { id?: unknown } | null | undefined)?.id;
+            if (typeof modelId !== 'string' || modelId.length === 0) continue;
+            if (!Object.prototype.hasOwnProperty.call(CLIENTS, modelId)) {
+                CLIENTS[modelId] = STANDARD_CLIENT.clone({
+                    model: modelId,
+                    sampling: samplingParamsForModelId(modelId)
+                });
+            }
+        }
+    } catch {
+        // Provider unreachable: CLIENTS keeps the static 'local/basalt'
+        // fallback (documented on populateClients above). No throw — callers
+        // (ensureClients) resolve either way.
+    }
+};
+
+// Cached in-flight (and settled) populate promise: concurrent callers share
+// ONE fetch; a settled failure is cached too — no retry storm, the process
+// restart is the retry. NEVER awaited at module load (no top-level await,
+// no fetch at import): service-route-ports.test.ts and friends import the
+// REAL module in the node environment, and the UI-side test graphs import it
+// with fetch stubs.
+let clientsPromise: Promise<void> | undefined;
+
+/**
+ * Populate CLIENTS from the provider's model list exactly once per process.
+ * Async client-selecting handlers (generation-list-clients,
+ * generation-create-new-story, generation-update-chapter) await this BEFORE
+ * parseClientId()/Object.keys(CLIENTS) so the served id set is the provider's
+ * CURRENT list, not a stale snapshot. Never rejects (see populateClients).
+ */
+export const ensureClients = (): Promise<void> => {
+    if (!clientsPromise) clientsPromise = populateClients();
+    return clientsPromise;
+};
 
 // ---------------------------------------------------------------------------
 // Client Selection (per-request clientId)
@@ -347,26 +400,27 @@ export const CLIENT = CLIENTS.BASALT;
  * The clientId is intentionally NOT persisted anywhere (no plotpoint.json
  * field, no DB row) — it changes per request and travels with every payload
  * (story creation, expansion, rewrite, fork). It is resolved against CLIENTS
- * here, the single source of truth for selectable story clients.
+ * here — the model-id-keyed map ensureClients() populates from the provider's
+ * /v1/models list.
  *
  * Fallback behaviour: an absent, empty, or unknown clientId resolves to the
- * default client (CLIENT = CLIENTS.BASALT) so a missing value can never
- * crash a generation. Request payloads that carry an EXPLICIT unknown id are
- * rejected earlier by parseClientId() — this fallback only covers calls that
- * never set a clientId at all.
+ * default client (CLIENT — the statically built 'local/basalt') so a missing
+ * value can never crash a generation, even before/without population.
+ * Request payloads that carry an EXPLICIT unknown id are rejected earlier by
+ * parseClientId() — this fallback only covers calls that never set a clientId
+ * at all.
  */
 export const resolveClient = (clientId?: string | null) => {
     if (!clientId) return CLIENT;
     // hasOwnProperty guard: CLIENTS is a plain object, so unguarded indexing
     // would resolve inherited names ('toString', 'constructor', ...) to
-    // prototype methods. The requestId is a runtime string, not the literal
-    // keys of CLIENTS, hence the Record widening (every client is a
-    // SimpleClient from simpleClient() in
+    // prototype methods. The requestId is a runtime model id, not a literal
+    // key of CLIENTS (every client is a SimpleClient from simpleClient() in
     // packages/agentic/harness/simple/modules/simple-client.ts:644).
     // Explicit malformed payloads are rejected upstream by parseClientId;
-    // the ?? CLIENT fallback covers ids absent from this deployment.
+    // the ?? CLIENT fallback covers ids absent from the fetched list.
     const selected: SimpleClient | undefined = Object.prototype.hasOwnProperty.call(CLIENTS, clientId)
-        ? (CLIENTS as Record<string, SimpleClient>)[clientId]
+        ? CLIENTS[clientId]
         : undefined;
     return selected ?? CLIENT;
 };
@@ -376,15 +430,16 @@ export const resolveClient = (clientId?: string | null) => {
  *
  * Returns:
  *   - { clientId }           when absent (undefined/null) or a known key of
- *                            CLIENTS (the key string is echoed back).
+ *                            CLIENTS (the model id is echoed back verbatim).
  *   - { error }              when the value is present but invalid:
  *                            non-string/empty → 'clientId must be a non-empty string'
  *                            unknown id       → 'Unknown clientId …' listing every
  *                            available key so the UI/caller can self-correct.
  *
- * Used by generation-create-new-story.ts (POST, incl. the fork branch) and
- * generation-update-chapter.ts (PATCH) so both endpoints share one validation
- * contract.
+ * The available-key list is DYNAMIC (Object.keys of the provider-fetched
+ * CLIENTS): callers that validate request payloads must await ensureClients()
+ * first so the served list is current (generation-create-new-story.ts and
+ * generation-update-chapter.ts do; generation-list-clients.ts returns it).
  */
 export const parseClientId = (raw: unknown): { clientId?: string; error?: string } => {
     // Absent values are legal — generation falls back to the default client.

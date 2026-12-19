@@ -34,7 +34,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { asHandlerMethod } from '@underload/service';
-import { DATABASE_BASE_DIR, MIN_WORDS_PER_CHAPTER, parseClientId, TARGET_WORD_COUNT_PROMPT } from './generation-config';
+import { DATABASE_BASE_DIR, ensureClients, MIN_WORDS_PER_CHAPTER, parseClientId, TARGET_WORD_COUNT_PROMPT } from './generation-config';
 import {
     buildExpandRequest,
     buildExpansionContext,
@@ -99,6 +99,11 @@ export const generationUpdateChapter = asHandlerMethod(async (_, parameters, var
     // background re-expansion/rewrite falls back to the default client. The
     // value is never persisted in plotpoint.json — it only selects the LLM
     // client for whatever this PATCH triggers.
+    // ensureClients() first (same reasoning as the create handler): CLIENTS
+    // is keyed by the provider's CURRENT model ids, so validation must see
+    // the fetched list. Cached promise; provider failure degrades to the
+    // static 'local/basalt' default instead of throwing.
+    await ensureClients();
     const clientIdCheck = parseClientId(body.clientId);
     if (clientIdCheck.error) {
         return {

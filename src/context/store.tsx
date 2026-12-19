@@ -1433,20 +1433,18 @@ type StoryStoreContextValue = {
     touchStory: (storyId: string) => void;
 };
 
-// Default LLM client id. Must stay in sync with the server-side fallback in
-// generation-config.ts (`CLIENT = CLIENTS.BASALT`) — the server applies the
-// same default when a payload carries no clientId, so a fresh UI and a
-// server-only fallback can never disagree on which model a story is written by.
-// This constant must move in lockstep with the CLIENTS map ('BASALT' is the
-// local/basalt entry's key — see generation-config.ts, and its model string is
-// the live deployment's NEXUS_DEFAULT_MODEL in
-// services/molab/deploy/molab-basalt-runtime.py): a stale id persisted
-// in localStorage — or this constant itself, when it drifts — is rejected by
-// the server's parseClientId with the current id list. It did drift:
-// 3235df7 "Upgraded Engines" retired the 'local/strata' entry and moved
-// CLIENT to CLIENTS.BASALT, leaving 'STRATA' here, so every default-client
-// payload 400'd with "Unknown clientId 'STRATA'".
-export const DEFAULT_CLIENT_ID = 'BASALT';
+// Default LLM client id. The server-side CLIENTS map (generation-config.ts)
+// is keyed by MODEL IDS VERBATIM — 'local/basalt' is both the statically
+// built default entry (CLIENT) and the fallback served when the provider's
+// /v1/models list is unreachable, so it is always a valid selection. The
+// server applies the same default when a payload carries no clientId, so a
+// fresh UI and a server-only fallback can never disagree on which model a
+// story is written by. Keys are no longer stable shorthand names: the id set
+// is whatever the provider discovers, so a stale id persisted in
+// localStorage is rejected by the server's parseClientId with the current id
+// list (that is why the UI refetches /v1/storyboard/clients and always
+// offers the persisted id as an option — see features/header.tsx).
+export const DEFAULT_CLIENT_ID = 'local/basalt';
 
 const DEFAULT_CONFIG: StoryStore['config'] = {
     // Every storyboard endpoint (list stories, story CRUD, clients) lives on

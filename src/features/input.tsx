@@ -244,9 +244,9 @@ export const StoryInput: React.FC = React.memo(() => {
             }));
 
             // POST to the server. clientId is the top-right dropdown selection
-            // (persisted in store.config.clientId, default 'BASALT') — the
-            // server validates it against its CLIENTS map and applies it to
-            // this generation only; it is never stored with the story.
+            // (persisted in store.config.clientId, default 'local/basalt') — the
+            // server validates it against its provider-fetched CLIENTS map and
+            // applies it to this generation only; it is never stored with the story.
             //
             // R3 — same-model capture: clientId is read HERE, at submit time,
             // and travels with the POST; when autoExpand is checked the server
