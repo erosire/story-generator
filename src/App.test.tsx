@@ -355,7 +355,7 @@ describe('StoryGeneratorApp', () => {
         let clientsCalls = 0;
         // Full id set from the server's provider-fetched CLIENTS map
         // (generation-config.ts) — model ids verbatim, default first.
-        const ALL_CLIENTS = ['local/basalt', 'makora/glm-5.3', 'sail/glm5', 'sail/kimi3', 'token/sol', 'vultr/glm-5.3-flash'];
+        const ALL_CLIENTS = ['local/basalt', 'nvidia/glm-5.3', 'sail/glm5', 'sail/kimi3', 'token/sol', 'vultr/glm-5.3-flash'];
         fetchMock.mockImplementation((url: string, init?: any) => {
             if (url === CLIENTS_URL && (!init || init.method === 'GET')) {
                 clientsCalls++;
@@ -408,7 +408,7 @@ describe('StoryGeneratorApp', () => {
         let clientsCalls = 0;
         // Full id set from the server's provider-fetched CLIENTS map
         // (generation-config.ts) — model ids verbatim, default first.
-        const ALL_CLIENTS = ['local/basalt', 'makora/glm-5.3', 'sail/glm5', 'sail/kimi3', 'token/sol', 'vultr/glm-5.3-flash'];
+        const ALL_CLIENTS = ['local/basalt', 'nvidia/glm-5.3', 'sail/glm5', 'sail/kimi3', 'token/sol', 'vultr/glm-5.3-flash'];
         fetchMock.mockImplementation((url: string, init?: any) => {
             if (url === CLIENTS_URL && (!init || init.method === 'GET')) {
                 clientsCalls++;

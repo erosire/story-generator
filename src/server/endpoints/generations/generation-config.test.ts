@@ -276,7 +276,7 @@ describe('dynamic CLIENTS population (ensureClients)', () => {
         const fetched = [
             'local/basalt',
             'local/qwen',
-            'makora/ds4-flash',
+            'sail/ds4-flash',
             'sail/kimi3',
             'token/sol',
             'vultr/glm-5.3'
@@ -301,7 +301,7 @@ describe('dynamic CLIENTS population (ensureClients)', () => {
             sampling: config.QWEN3_8_SAMPLING_PARAMS
         });
         expect(mocks.STANDARD_CLIENT.clone).toHaveBeenNthCalledWith(3, {
-            model: 'makora/ds4-flash',
+            model: 'sail/ds4-flash',
             sampling: config.DEFAULT_SAMPLING_PARAMS
         });
         expect(mocks.STANDARD_CLIENT.clone).toHaveBeenNthCalledWith(4, {
