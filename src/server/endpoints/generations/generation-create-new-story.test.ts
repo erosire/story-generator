@@ -60,10 +60,10 @@ vi.mock('./generation-config', () => {
     // the handler paths under test drive via parseClientId below.
     const mockClient = createMockClient();
 
-    // Test-only CLIENTS surface: 'Qwen3_8' is the only selectable id, mirroring
-    // the production default while keeping the fake parseClientId contract
-    // deterministic (unknown id → 400 with the exact production error shape).
-    const clients: Record<string, any> = { Qwen3_8: mockClient };
+    // Test-only CLIENTS surface: explicit and default ids remain selectable so
+    // provenance tests can distinguish plotline and expansion operations while
+    // unknown ids still produce the exact production error shape.
+    const clients: Record<string, any> = { Qwen3_8: mockClient, 'local/basalt': mockClient };
 
     return {
         useApiMethod: 'format',
@@ -80,6 +80,7 @@ vi.mock('./generation-config', () => {
         MIN_PLOTPOINTS_PER_CHAPTER: 10,
         REFUSAL_PATTERNS: ['I cannot fulfill', 'I will not'],
         DATABASE_BASE_DIR: 'storyboard',
+        DEFAULT_CLIENT_MODEL_ID: 'local/basalt',
         CLIENT: mockClient,
         CLIENTS: clients,
         // Production populateClients() is fetch-driven; the mocked module has
@@ -135,6 +136,7 @@ vi.mock('@presource/core', async (importOriginal) => {
 // Import handler AND mock target AFTER mocks are set up
 import { CLIENT, resolveClient, DATABASE_BASE_DIR } from './generation-config';
 import { generationCreateNewStory } from './generation-create-new-story';
+import { generationGetStoryData } from './generation-get-story-data';
 // buildExpandRequest is the real (non-mocked, prompt-only) helper from
 // story-utils — used to build exact expected context.request values in the
 // plotline-only tests so the assertions stay in lockstep with the prompt.
@@ -291,9 +293,20 @@ describe('generationCreateNewStory', () => {
         expect(storyMeta.status).toBe('completed');
         expect(storyMeta.validation).toEqual({ valid: true, reason: 'plotline complete', attempt: 0 });
         expect(storyMeta.chapters).toEqual([
-            { number: '1', title: 'Chapter One', plotpoints: plotpointsFor('Plot point A') },
-            { number: '2', title: 'Chapter Two', plotpoints: plotpointsFor('Plot point B') },
-            { number: '3', title: 'Chapter Three', plotpoints: plotpointsFor('Plot point C') }
+            { number: '1', title: 'Chapter One', plotpoints: plotpointsFor('Plot point A'), model: 'local/basalt' },
+            { number: '2', title: 'Chapter Two', plotpoints: plotpointsFor('Plot point B'), model: 'local/basalt' },
+            { number: '3', title: 'Chapter Three', plotpoints: plotpointsFor('Plot point C'), model: 'local/basalt' }
+        ]);
+
+        const getResult = await generationGetStoryData(
+            mockContext,
+            createMockParameters(storyId),
+            { root: projectRoot }
+        );
+        expect(getResult.response.chapters.map((chapter: any) => chapter.model)).toEqual([
+            'local/basalt',
+            'local/basalt',
+            'local/basalt'
         ]);
 
         // plotpoint.md should also be created
@@ -428,6 +441,11 @@ describe('generationCreateNewStory', () => {
         // gain a clientId field (the story dir is the story's persistent state).
         const storyMeta = JSON.parse(fs.readFileSync(path.join(storyboardDir, 'plotpoint.json'), 'utf-8'));
         expect(storyMeta).not.toHaveProperty('clientId');
+        expect(storyMeta.chapters.map((chapter: any) => chapter.model)).toEqual([
+            'Qwen3_8',
+            'Qwen3_8',
+            'Qwen3_8'
+        ]);
         expect(storyMeta.storyId).toBe(storyId);
         expect(storyMeta.storyline).toBe(TEST_STORYLINE);
     });
@@ -514,8 +532,8 @@ describe('generationCreateNewStory', () => {
         expect(finalMeta.status).toBe('completed');
         expect(finalMeta.validation).toEqual({ valid: true, reason: 'plotline complete', attempt: 0 });
         expect(finalMeta.chapters).toEqual([
-            { number: '1', title: 'Chapter One', plotpoints: plotpointsFor('Plot A') },
-            { number: '2', title: 'Chapter Two', plotpoints: plotpointsFor('Plot B') }
+            { number: '1', title: 'Chapter One', plotpoints: plotpointsFor('Plot A'), model: 'local/basalt' },
+            { number: '2', title: 'Chapter Two', plotpoints: plotpointsFor('Plot B'), model: 'local/basalt' }
         ]);
     });
 
@@ -584,8 +602,8 @@ describe('generationCreateNewStory', () => {
         const plotpointJsonPath = path.join(storyboardDir, 'plotpoint.json');
 
         const plotFixtures = [
-            { number: '1', title: 'Chapter One', plotpoints: plotpointsFor('Plot 1') },
-            { number: '2', title: 'Chapter Two', plotpoints: plotpointsFor('Plot 2') }
+            { number: '1', title: 'Chapter One', plotpoints: plotpointsFor('Plot 1'), model: 'Qwen3_8' },
+            { number: '2', title: 'Chapter Two', plotpoints: plotpointsFor('Plot 2'), model: 'Qwen3_8' }
         ];
         const { seenRequests } = stubClientForAutoExpand(['Chapter One', 'Chapter Two']);
 
@@ -655,7 +673,7 @@ describe('generationCreateNewStory', () => {
         expect(chapter1.context.request).toBe(buildExpandRequest('1', 'Chapter One'));
         expect(chapter1.context.appending).toEqual([summaryEntry(plotFixtures[0]), summaryEntry(plotFixtures[1])]);
         expect(chapter1.revisions).toEqual([
-            { content: EXPANSION_CONTENT, wordCount: EXPANSION_WORD_COUNT, generationTimeMs: expect.any(Number) }
+            { content: EXPANSION_CONTENT, wordCount: EXPANSION_WORD_COUNT, generationTimeMs: expect.any(Number), model: 'Qwen3_8' }
         ]);
         // Markdown mirror carries the same finalized content.
         expect(fs.readFileSync(path.join(chapterDir, 'chapter-001.md'), 'utf-8')).toBe(
@@ -674,7 +692,7 @@ describe('generationCreateNewStory', () => {
             summaryEntry(plotFixtures[1])
         ]);
         expect(chapter2.revisions).toEqual([
-            { content: EXPANSION_CONTENT, wordCount: EXPANSION_WORD_COUNT, generationTimeMs: expect.any(Number) }
+            { content: EXPANSION_CONTENT, wordCount: EXPANSION_WORD_COUNT, generationTimeMs: expect.any(Number), model: 'Qwen3_8' }
         ]);
         expect(fs.readFileSync(path.join(chapterDir, 'chapter-002.md'), 'utf-8')).toBe(
             `## ${EXPANSION_TITLE}\n\n${EXPANSION_CONTENT}`
@@ -1212,8 +1230,8 @@ describe('generationCreateNewStory', () => {
         const finalMeta = JSON.parse(fs.readFileSync(plotpointJsonPath, 'utf-8'));
         expect(finalMeta.validation).toEqual({ valid: true, reason: 'plotline complete', attempt: 2 });
         expect(finalMeta.chapters).toEqual([
-            { number: '1', title: 'Chapter One', plotpoints: plotpointsFor('Plot point A') },
-            { number: '2', title: 'Chapter Two', plotpoints: plotpointsFor('Plot point B') }
+            { number: '1', title: 'Chapter One', plotpoints: plotpointsFor('Plot point A'), model: 'local/basalt' },
+            { number: '2', title: 'Chapter Two', plotpoints: plotpointsFor('Plot point B'), model: 'local/basalt' }
         ]);
 
         // No [retry N] story entry may have been spawned.
@@ -1284,8 +1302,8 @@ describe('generationCreateNewStory', () => {
         const finalMeta = JSON.parse(fs.readFileSync(plotpointJsonPath, 'utf-8'));
         expect(finalMeta.validation).toEqual({ valid: true, reason: 'plotline complete', attempt: 2 });
         expect(finalMeta.chapters).toEqual([
-            { number: '1', title: 'Chapter One', plotpoints: plotpointsFor('Plot point A') },
-            { number: '2', title: 'Chapter Two', plotpoints: plotpointsFor('Plot point B', 12) }
+            { number: '1', title: 'Chapter One', plotpoints: plotpointsFor('Plot point A'), model: 'local/basalt' },
+            { number: '2', title: 'Chapter Two', plotpoints: plotpointsFor('Plot point B', 12), model: 'local/basalt' }
         ]);
 
         // No [retry N] story entry may have been spawned.
@@ -1377,8 +1395,8 @@ describe('generationCreateNewStory', () => {
 
         // The accepted chapter and the broken chapter are both preserved.
         expect(originalMeta.chapters).toEqual([
-            { number: '1', title: 'Chapter One', plotpoints: plotpointsFor('Plot point A') },
-            { number: '2', title: 'Chapter Two', plotpoints: ['I cannot fulfill this request.'] }
+            { number: '1', title: 'Chapter One', plotpoints: plotpointsFor('Plot point A'), model: 'local/basalt' },
+            { number: '2', title: 'Chapter Two', plotpoints: ['I cannot fulfill this request.'], model: 'local/basalt' }
         ]);
 
         // No [retry N] story entry may have been spawned.
@@ -1512,8 +1530,8 @@ describe('generationCreateNewStory', () => {
 
         // The accepted chapter and the broken chapter are both preserved.
         expect(JSON.parse(fs.readFileSync(originalPlotpointPath, 'utf-8')).chapters).toEqual([
-            { number: '1', title: 'Chapter One', plotpoints: plotpointsFor('Plot point A') },
-            { number: '2', title: 'Chapter Two', plotpoints: [] }
+            { number: '1', title: 'Chapter One', plotpoints: plotpointsFor('Plot point A'), model: 'local/basalt' },
+            { number: '2', title: 'Chapter Two', plotpoints: [], model: 'local/basalt' }
         ]);
 
         // No [retry N] story entry may have been spawned.
@@ -1789,7 +1807,7 @@ describe('generationCreateNewStory', () => {
         // Step 1: create the story (plotline-only, 3 chapters) and wait for completion.
         const createResult = await generationCreateNewStory(
             mockContext,
-            createMockParameters(storyId, { storyline: TEST_STORYLINE, chapterCount: 3 }),
+            createMockParameters(storyId, { storyline: TEST_STORYLINE, chapterCount: 3, clientId: 'Qwen3_8' }),
             { root: projectRoot }
         );
         expect(createResult.status).toBe(200);
@@ -1807,7 +1825,10 @@ describe('generationCreateNewStory', () => {
         seenRequests.length = 0;
         const appendResult = await generationCreateNewStory(
             mockContext,
-            createMockParameters(storyId, { append: { chapterCount: 3, notes: 'steer toward the final battle' } }),
+            createMockParameters(storyId, {
+                append: { chapterCount: 3, notes: 'steer toward the final battle' },
+                clientId: 'local/basalt'
+            }),
             { root: projectRoot }
         );
         expect(appendResult.status).toBe(200);
@@ -1841,12 +1862,12 @@ describe('generationCreateNewStory', () => {
         expect(finalMeta.chapterCount).toBe(6);
         expect(finalMeta.status).toBe('completed');
         expect(finalMeta.chapters).toEqual([
-            { number: '1', title: 'Chapter One', plotpoints: plotpointsFor('Plot point A') },
-            { number: '2', title: 'Chapter Two', plotpoints: plotpointsFor('Plot point B') },
-            { number: '3', title: 'Chapter Three', plotpoints: plotpointsFor('Plot point C') },
-            { number: '4', title: 'New Arc Begins', plotpoints: ['Plot E', 'Plot F'] },
-            { number: '5', title: 'The Split', plotpoints: ['Plot G'] },
-            { number: '6', title: 'Final Stand', plotpoints: ['Plot H', 'Plot I'] }
+            { number: '1', title: 'Chapter One', plotpoints: plotpointsFor('Plot point A'), model: 'Qwen3_8' },
+            { number: '2', title: 'Chapter Two', plotpoints: plotpointsFor('Plot point B'), model: 'Qwen3_8' },
+            { number: '3', title: 'Chapter Three', plotpoints: plotpointsFor('Plot point C'), model: 'Qwen3_8' },
+            { number: '4', title: 'New Arc Begins', plotpoints: ['Plot E', 'Plot F'], model: 'local/basalt' },
+            { number: '5', title: 'The Split', plotpoints: ['Plot G'], model: 'local/basalt' },
+            { number: '6', title: 'Final Stand', plotpoints: ['Plot H', 'Plot I'], model: 'local/basalt' }
         ]);
 
         // Append is PLOTPOINTS ONLY: no expanded .md files (the create step
@@ -2023,7 +2044,12 @@ describe('generationCreateNewStory', () => {
         // chapter 3 never reached. status 'generating' is frozen by the dead
         // background job. NO chapter payloads exist (plotOnly writes them only
         // at full completion).
-        const originalChapter1 = { number: '1', title: 'Original Opening', plotpoints: plotpointsFor('Original A') };
+        const originalChapter1 = {
+            number: '1',
+            title: 'Original Opening',
+            plotpoints: plotpointsFor('Original A'),
+            model: 'local/original-plotline'
+        };
         const partialChapter2 = { number: '2', title: 'Half-Streamed', plotpoints: plotpointsFor('Partial B', 4) };
         const { plotpointJsonPath, chapterDir } = seedInterruptedStory(storyId, {
             storyId,
@@ -2035,9 +2061,11 @@ describe('generationCreateNewStory', () => {
 
         const { seenRequests, format } = pinResumeClient();
 
-        const result = await generationCreateNewStory(mockContext, createMockParameters(storyId, { resume: {} }), {
-            root: projectRoot
-        });
+        const result = await generationCreateNewStory(
+            mockContext,
+            createMockParameters(storyId, { resume: {}, clientId: 'Qwen3_8' }),
+            { root: projectRoot }
+        );
         // Chapter 1 is complete; chapters 2+3 are regenerated → 2 remaining.
         expect(result.status).toBe(200);
         expect(result.response).toEqual({ storyId, resumed: 2, chapterCount: 3 });
@@ -2066,8 +2094,8 @@ describe('generationCreateNewStory', () => {
         expect(finalMeta.validation).toEqual({ valid: true, reason: 'plotline complete (resumed)', attempt: 0 });
         expect(finalMeta.chapters).toEqual([
             originalChapter1,
-            { number: '2', title: 'Resumed Chapter 2', plotpoints: plotpointsFor('Resumed plot 2') },
-            { number: '3', title: 'Resumed Chapter 3', plotpoints: plotpointsFor('Resumed plot 3') }
+            { number: '2', title: 'Resumed Chapter 2', plotpoints: plotpointsFor('Resumed plot 2'), model: 'Qwen3_8' },
+            { number: '3', title: 'Resumed Chapter 3', plotpoints: plotpointsFor('Resumed plot 3'), model: 'Qwen3_8' }
         ]);
 
         // Skeleton payloads for ALL three chapters (the interrupted create had
@@ -2146,7 +2174,7 @@ describe('generationCreateNewStory', () => {
         expect(finalMeta.validation).toEqual({ valid: true, reason: 'plotline complete (resumed)', attempt: 0 });
         expect(finalMeta.chapters).toEqual([
             { number: '1', title: 'Kept Opening', plotpoints: plotpointsFor('Kept A') },
-            { number: '2', title: 'Resumed Chapter 2', plotpoints: plotpointsFor('Resumed plot 2') }
+            { number: '2', title: 'Resumed Chapter 2', plotpoints: plotpointsFor('Resumed plot 2'), model: 'local/basalt' }
         ]);
     }, 30000);
 
@@ -2216,8 +2244,8 @@ describe('generationCreateNewStory', () => {
         expect(finalMeta.chapters).toEqual([
             { number: '1', title: 'Kept Opening', plotpoints: plotpointsFor('Kept A') },
             { number: '2', title: 'Kept Middle', plotpoints: plotpointsFor('Kept B') },
-            { number: '3', title: 'Resumed Chapter 3', plotpoints: plotpointsFor('Resumed plot 3') },
-            { number: '4', title: 'Resumed Chapter 4', plotpoints: plotpointsFor('Resumed plot 4') }
+            { number: '3', title: 'Resumed Chapter 3', plotpoints: plotpointsFor('Resumed plot 3'), model: 'local/basalt' },
+            { number: '4', title: 'Resumed Chapter 4', plotpoints: plotpointsFor('Resumed plot 4'), model: 'local/basalt' }
         ]);
 
         // Chapter 1's expanded payload is byte-identical — skeleton writes are

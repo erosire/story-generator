@@ -41,6 +41,9 @@
 //   returns: { chapters: Chapter[], meta: StoryMeta | null }
 //   Each chapter includes plotpoints and expansion status. Expanded chapters
 //   include content/length/generationTimeMs; pending chapters have expanded=false.
+//   chapter.model is the logical model that generated its plotpoints, and each
+//   revision.model is the logical model that generated that expansion/rewrite.
+//   Both are optional for legacy payloads; the JSON is passed through unchanged.
 //   meta.lastUpdatedAt (plotpoint.json mtime) is the staleness key the static
 //   memory compares against the cached record. 404 if the storyId dir doesn't
 //   exist yet (no POST issued / generation hasn't started creating files).
@@ -398,6 +401,9 @@ export async function fetchStoryData(
 
     // 200 — server always returns { chapters, meta } (may both be empty
     // for a freshly created dir; see generation-get-story-data.test.ts:222-241).
+    // StoryData includes the optional chapter/revision model fields. Return the
+    // parsed payload directly rather than reconstructing chapters field-by-field,
+    // so plotpoint and per-revision generation models survive fetch and polling.
     const data = (await response.json()) as StoryData;
     return { status: 'data', data };
 }
@@ -500,9 +506,16 @@ export async function pollStoryData(params: {
     // Signature of a StoryData used for equality comparison in remote stable mode.
     // We track the total number of chapters and the number of expanded chapters
     // (plot outline generation adds chapters, chapter expansion flips expanded flags,
-    // so both dimensions capture meaningful state changes).
+    // so both dimensions capture meaningful state changes). Model metadata is
+    // included as well: a model-only refresh must not be mistaken for an already
+    // stable response while the newly recorded provenance is still arriving.
     const signatureOf = (data: StoryData) =>
-        `${data.chapters.length}|${data.chapters.filter((c) => c.expanded).length}`;
+        `${data.chapters.length}|${data.chapters.filter((c) => c.expanded).length}|${JSON.stringify(
+            data.chapters.map((chapter) => [
+                chapter.model ?? null,
+                (chapter.revisions ?? []).map((revision) => revision.model ?? null)
+            ])
+        )}`;
 
     // Loop until completion, hard error, or external cancellation.
     while (true) {

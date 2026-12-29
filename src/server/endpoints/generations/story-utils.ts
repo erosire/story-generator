@@ -12,6 +12,7 @@ import { type TSchema, Type } from '@sinclair/typebox';
 import { jsonComplete } from '@presource/core';
 import {
     DATABASE_BASE_DIR,
+    DEFAULT_CLIENT_MODEL_ID,
     EXPAND_TIMEOUT_MS,
     MAX_EXPAND_ATTEMPTS,
     OPENING_USER_MESSAGE,
@@ -25,9 +26,351 @@ import {
 // Types
 // ---------------------------------------------------------------------------
 
+/**
+ * Explicit ownership of progressive revision placeholders for one expansion.
+ * Indices are recorded only when this operation appends a placeholder; copied
+ * or legacy streaming entries never enter this set.
+ */
+export type ExpansionOperation = {
+    streamingRevisionIndexes: Set<number>;
+    // In-memory fingerprints let stale indices be reconciled without adding
+    // implementation-only fields to the persisted revision schema.
+    placeholderSnapshots?: Map<number, StoredChapterRevision>;
+    // Set when an external mutation makes ownership ambiguous; finalization
+    // fails safely instead of appending a duplicate partial/final pair.
+    ownershipConflict?: boolean;
+    // Prevents late streaming callbacks from writing after finalization/rollback.
+    completed?: boolean;
+};
+
 export type ExpandChapterResult = {
     title: string;
     content: string;
+    // Non-enumerable at runtime so the existing {title, content} result shape
+    // remains unchanged for callers and tests.
+    operation?: ExpansionOperation;
+};
+
+type StoredChapterRevision = {
+    content: string;
+    wordCount: number;
+    // Missing timing is retained for legacy finalized entries. It is distinct
+    // from an explicit streaming sentinel (0) and is omitted from JSON.
+    generationTimeMs?: number;
+    model?: string;
+};
+
+// Legacy revisions predate timing metadata and are finalized when the field is
+// absent. Only an explicit zero denotes an in-flight streaming placeholder.
+export const isChapterRevisionFinalized = (
+    revision: { generationTimeMs?: number } | null | undefined
+): boolean => revision != null && (revision.generationTimeMs === undefined || revision.generationTimeMs > 0);
+
+// Track every active operation, not only the latest one. Numeric ownership is
+// remapped whenever a revision is spliced so concurrent operations cannot
+// invalidate one another's placeholders. A single active operation is the only
+// permitted fallback for legacy callers that construct a fresh result object.
+const activeExpansionOperations = new Map<string, Set<ExpansionOperation>>();
+
+const registerExpansionOperation = (chapterJsonPath: string, operation: ExpansionOperation): void => {
+    let operations = activeExpansionOperations.get(chapterJsonPath);
+    if (!operations) {
+        operations = new Set<ExpansionOperation>();
+        activeExpansionOperations.set(chapterJsonPath, operations);
+    }
+    operations.add(operation);
+};
+
+const unregisterExpansionOperation = (chapterJsonPath: string, operation: ExpansionOperation): void => {
+    const operations = activeExpansionOperations.get(chapterJsonPath);
+    if (!operations) return;
+    operations.delete(operation);
+    if (operations.size === 0) activeExpansionOperations.delete(chapterJsonPath);
+};
+
+const registeredOperationsForChapter = (chapterJsonPath: string): ExpansionOperation[] => [
+    ...(activeExpansionOperations.get(chapterJsonPath) ?? [])
+];
+
+const activeOperationsForChapter = (chapterJsonPath: string): ExpansionOperation[] =>
+    registeredOperationsForChapter(chapterJsonPath).filter((operation) => !operation.completed);
+
+// A fresh legacy result has no operation handle. It may finalize a placeholder
+// only when exactly one active operation can own that placeholder; multiple
+// active operations make the fallback ambiguous and must not cross-finalize.
+const unambiguousExpansionOperation = (chapterJsonPath: string): ExpansionOperation | undefined => {
+    const operations = activeOperationsForChapter(chapterJsonPath);
+    return operations.length === 1 ? operations[0] : undefined;
+};
+
+// Preserve registration order for fingerprint reconciliation. The explicit
+// operation is appended when it was not registered (useful for legacy writers).
+const orderedExpansionOperations = (chapterJsonPath: string, operation: ExpansionOperation): ExpansionOperation[] => {
+    const operations = registeredOperationsForChapter(chapterJsonPath);
+    if (!operations.includes(operation)) operations.push(operation);
+    return operations;
+};
+
+/**
+ * Remap every active operation after a revision splice. Ownership is object-
+ * identity based, so this works even when concurrent operations use the same
+ * model id. Deleted placeholders lose ownership; later indices shift left.
+ */
+export const remapExpansionOperations = (
+    chapterJsonPath: string,
+    removedIndex: number,
+    removedCount = 1
+): void => {
+    if (removedCount <= 0) return;
+    const operations = activeExpansionOperations.get(chapterJsonPath);
+    if (!operations) return;
+    const removedEnd = removedIndex + removedCount;
+    for (const operation of operations) {
+        const previousIndexes = [...operation.streamingRevisionIndexes];
+        operation.streamingRevisionIndexes.clear();
+        for (const index of previousIndexes) {
+            if (index >= removedIndex && index < removedEnd) continue;
+            operation.streamingRevisionIndexes.add(index >= removedEnd ? index - removedCount : index);
+        }
+        const previousSnapshots = operation.placeholderSnapshots
+            ? [...operation.placeholderSnapshots.entries()]
+            : [];
+        operation.placeholderSnapshots?.clear();
+        for (const [index, snapshot] of previousSnapshots) {
+            if (index >= removedIndex && index < removedEnd) continue;
+            operation.placeholderSnapshots?.set(index >= removedEnd ? index - removedCount : index, snapshot);
+        }
+    }
+};
+
+const normalizeLegacyRevision = (entry: any): StoredChapterRevision => ({
+    content: entry?.content ?? '',
+    wordCount: typeof entry?.wordCount === 'number' ? entry.wordCount : 0,
+    // Preserve missing timing instead of collapsing it into the streaming
+    // sentinel. GET still renders the legacy display default of zero.
+    ...(typeof entry?.generationTimeMs === 'number'
+        ? { generationTimeMs: entry.generationTimeMs }
+        : {}),
+    ...(typeof entry?.model === 'string' ? { model: entry.model } : {})
+});
+
+const sameRevision = (left: StoredChapterRevision, right: StoredChapterRevision): boolean =>
+    left.content === right.content &&
+    left.wordCount === right.wordCount &&
+    left.generationTimeMs === right.generationTimeMs &&
+    left.model === right.model;
+
+const snapshotRevision = (revision: StoredChapterRevision): StoredChapterRevision => ({
+    content: revision.content,
+    wordCount: revision.wordCount,
+    ...(typeof revision.generationTimeMs === 'number'
+        ? { generationTimeMs: revision.generationTimeMs }
+        : {}),
+    ...(typeof revision.model === 'string' ? { model: revision.model } : {})
+});
+
+const operationSnapshots = (operation: ExpansionOperation): Map<number, StoredChapterRevision> => {
+    if (!operation.placeholderSnapshots) operation.placeholderSnapshots = new Map();
+    return operation.placeholderSnapshots;
+};
+
+const claimedByAnotherOperation = (
+    operations: ExpansionOperation[],
+    operation: ExpansionOperation,
+    index: number
+): boolean => operations.some((candidate) => candidate !== operation && candidate.streamingRevisionIndexes.has(index));
+
+const operationOwnsSnapshot = (
+    candidate: ExpansionOperation,
+    snapshot: StoredChapterRevision,
+    revisions: StoredChapterRevision[]
+): boolean => {
+    for (const index of candidate.streamingRevisionIndexes) {
+        const candidateSnapshot = candidate.placeholderSnapshots?.get(index);
+        if (candidateSnapshot) {
+            if (sameRevision(candidateSnapshot, snapshot)) return true;
+            continue;
+        }
+        const candidateRevision = revisions[index];
+        if (candidateRevision?.generationTimeMs === 0 && sameRevision(candidateRevision, snapshot)) return true;
+    }
+    return false;
+};
+
+/**
+ * Reconcile ownership after any array mutation, including callers that edit
+ * JSON outside the normal splice helpers. Fingerprints remap shifted entries,
+ * while duplicate identical fingerprints are assigned by registration order.
+ * If that assignment is not one-to-one, ownership is dropped and marked as a
+ * conflict instead of consuming an arbitrary same-model placeholder.
+ */
+const reconcileOwnedPlaceholders = (
+    revisions: StoredChapterRevision[],
+    operation: ExpansionOperation,
+    chapterJsonPath?: string
+): void => {
+    const snapshots = operation.placeholderSnapshots;
+    const operations = chapterJsonPath ? orderedExpansionOperations(chapterJsonPath, operation) : [operation];
+    for (const index of [...operation.streamingRevisionIndexes]) {
+        const revision = revisions[index];
+        const snapshot = snapshots?.get(index);
+        if (!snapshot) {
+            // Operations without fingerprints retain their explicit numeric
+            // ownership; only a missing entry loses that ownership.
+            if (revision?.generationTimeMs === 0) continue;
+            operation.streamingRevisionIndexes.delete(index);
+            continue;
+        }
+
+        const matchingIndices = revisions
+            .map((candidate, candidateIndex) => ({ candidate, candidateIndex }))
+            .filter(
+                ({ candidate }) => candidate.generationTimeMs === 0 && sameRevision(candidate, snapshot)
+            )
+            .map(({ candidateIndex }) => candidateIndex);
+        const currentMatches =
+            revision?.generationTimeMs === 0 && sameRevision(revision, snapshot);
+        const snapshotOperations = operations.filter(
+            (candidate) => candidate === operation || operationOwnsSnapshot(candidate, snapshot, revisions)
+        );
+        let expectedIndex: number | undefined;
+        let conflict = false;
+
+        if (matchingIndices.length === 0) {
+            // A changed streaming entry cannot be safely reassigned. A missing
+            // entry simply loses ownership because an external deletion already
+            // removed it.
+            conflict = revision?.generationTimeMs === 0;
+        } else if (matchingIndices.length === 1) {
+            const matchedIndex = matchingIndices[0];
+            if (claimedByAnotherOperation(operations, operation, matchedIndex)) {
+                // Never steal a physical placeholder owned by another operation,
+                // even if its fingerprint differs from this operation's snapshot.
+                conflict = true;
+            } else if (currentMatches) {
+                // Two operations claiming the same fingerprint/index is
+                // ambiguous even when there is only one physical candidate.
+                if (snapshotOperations.length === 1) expectedIndex = matchedIndex;
+                else conflict = true;
+            } else if (snapshotOperations.length === 1 && snapshotOperations[0] === operation) {
+                expectedIndex = matchedIndex;
+            } else {
+                conflict = true;
+            }
+        } else {
+            // Duplicate fingerprints are resolvable only when every candidate
+            // belongs to a distinct operation in registration order. Otherwise
+            // an external shift can make two identical partials indistinguishable.
+            if (snapshotOperations.length !== matchingIndices.length) {
+                conflict = true;
+            } else {
+                const ownedIndexes = snapshotOperations.map((candidate) =>
+                    [...candidate.streamingRevisionIndexes].filter((candidateIndex) => {
+                        const candidateSnapshot = candidate.placeholderSnapshots?.get(candidateIndex);
+                        if (candidateSnapshot) return sameRevision(candidateSnapshot, snapshot);
+                        const candidateRevision = revisions[candidateIndex];
+                        return (
+                            candidateRevision?.generationTimeMs === 0 &&
+                            sameRevision(candidateRevision, snapshot)
+                        );
+                    })
+                );
+                const flattenedIndexes = ownedIndexes.flat();
+                if (
+                    ownedIndexes.some((indexes) => indexes.length !== 1) ||
+                    new Set(flattenedIndexes).size !== flattenedIndexes.length
+                ) {
+                    conflict = true;
+                } else {
+                    const expectedByOperation = new Map<ExpansionOperation, number>();
+                    matchingIndices.forEach((matchedIndex, position) => {
+                        expectedByOperation.set(snapshotOperations[position], matchedIndex);
+                    });
+                    // Registration order disambiguates normal concurrent writes;
+                    // a swapped/stale assignment is rejected rather than guessed.
+                    for (const [candidate, expected] of expectedByOperation) {
+                        const ownedIndex = ownedIndexes[snapshotOperations.indexOf(candidate)][0];
+                        const candidateRevision = revisions[ownedIndex];
+                        if (
+                            claimedByAnotherOperation(operations, candidate, expected) ||
+                            (candidateRevision?.generationTimeMs === 0 &&
+                                sameRevision(candidateRevision, snapshot) &&
+                                ownedIndex !== expected)
+                        ) {
+                            conflict = true;
+                        }
+                    }
+                    expectedIndex = expectedByOperation.get(operation);
+                    if (expectedIndex === undefined || (currentMatches && expectedIndex !== index)) {
+                        conflict = true;
+                    }
+                }
+            }
+        }
+
+        if (conflict || expectedIndex === undefined) {
+            if (revision?.generationTimeMs === 0 || matchingIndices.length > 1) {
+                operation.ownershipConflict = true;
+            }
+            operation.streamingRevisionIndexes.delete(index);
+            snapshots?.delete(index);
+            continue;
+        }
+        if (expectedIndex !== index) {
+            operation.streamingRevisionIndexes.delete(index);
+            operation.streamingRevisionIndexes.add(expectedIndex);
+            snapshots?.delete(index);
+            snapshots?.set(expectedIndex, snapshot);
+        }
+    }
+};
+
+/**
+ * Migrate every legacy revision source before a writer creates revisions[].
+ * Current revisions are retained verbatim; legacy history and result data are
+ * appended without inventing model ids. Exact duplicates are ignored only when
+ * a current revisions array already exists, which makes repeated reads safe.
+ */
+export const migrateChapterRevisions = (payload: Record<string, any>): StoredChapterRevision[] => {
+    const hasCurrentRevisions = Array.isArray(payload.revisions) && payload.revisions.length > 0;
+    const revisions: StoredChapterRevision[] = hasCurrentRevisions ? [...payload.revisions] : [];
+    const append = (revision: StoredChapterRevision) => {
+        if (!hasCurrentRevisions || !revisions.some((existing) => sameRevision(existing, revision))) {
+            revisions.push(revision);
+        }
+    };
+
+    if (Array.isArray(payload.history)) {
+        for (const entry of payload.history) append(normalizeLegacyRevision(entry));
+    }
+    const legacyResult =
+        payload.result && typeof payload.result.content === 'string' && payload.result.content.length > 0
+            ? payload.result
+            : payload.expansion;
+    if (legacyResult && typeof legacyResult.content === 'string' && legacyResult.content.length > 0) {
+        append({
+            content: legacyResult.content,
+            wordCount: typeof payload.expansion?.wordCount === 'number' ? payload.expansion.wordCount : 0,
+            ...(typeof payload.generationTimeMs === 'number'
+                ? { generationTimeMs: payload.generationTimeMs }
+                : {}),
+            ...(typeof payload.result?.model === 'string'
+                ? { model: payload.result.model }
+                : typeof payload.expansion?.model === 'string'
+                  ? { model: payload.expansion.model }
+                  : {})
+        });
+    }
+    return revisions;
+};
+
+// Once legacy entries have been migrated into revisions[], remove the old
+// fields so a later progressive/final write cannot migrate them twice.
+const discardLegacyChapterFields = (payload: Record<string, any>): void => {
+    delete payload.history;
+    delete payload.result;
+    delete payload.expansion;
+    delete payload.generationTimeMs;
 };
 
 // ---------------------------------------------------------------------------
@@ -87,6 +430,29 @@ export const createStoryClient = (clientId?: string) => {
 };
 
 /**
+ * Return the logical model id carried by the actual story client.
+ *
+ * SimpleClient.model() is the source of truth because clone() preserves the
+ * selected model. The clientId fallback keeps lightweight test doubles (which
+ * may omit model()) faithful to the request contract; the final fallback is
+ * the same static default used by generation-config.ts.
+ */
+export const resolveStoryClientModel = (client: ReturnType<typeof createStoryClient>, clientId?: string): string => {
+    const model = typeof client?.model === 'function' ? client.model() : undefined;
+    if (typeof model === 'string' && model.length > 0) return model;
+    // Some lightweight mocks clone without forwarding model(). Ask the
+    // resolver for the default client in that case, while avoiding a second
+    // resolution for explicit ids (whose validated id is already the logical
+    // model id).
+    if (!clientId) {
+        const resolvedClient = resolveClient(clientId);
+        const resolvedModel = typeof resolvedClient?.model === 'function' ? resolvedClient.model() : undefined;
+        if (typeof resolvedModel === 'string' && resolvedModel.length > 0) return resolvedModel;
+    }
+    return clientId || DEFAULT_CLIENT_MODEL_ID;
+};
+
+/**
  * The first user message seeded into the conversation history.
  * Re-exported here for convenience so consumers don't need to import from generation-config directly.
  */
@@ -121,9 +487,9 @@ export const buildAppendingFromChapters = (
  * truncated/broken revision and poison the context of any later expansion.
  *
  * Cleanup contract (mirrors deleteChapter in generation-update-chapter.ts):
- *   - Strip ONLY trailing streaming entries (generationTimeMs === 0) from
- *     revisions[]. Finalized revisions from earlier successful expansions are
- *     kept — a failed re-expand/rewrite must not destroy the previous revision.
+ *   - Migrate legacy history/result fields, then remove ONLY streaming indices
+ *     explicitly owned by this failed operation. Copied/pre-existing streaming
+ *     and finalized revisions remain untouched.
  *   - .md mirror: rewrite from the latest surviving finalized revision, or
  *     remove the file entirely when none remain (chapter returns to
  *     plotlines-only and is expandable again).
@@ -131,30 +497,49 @@ export const buildAppendingFromChapters = (
  * Best-effort by design: a rollback failure must not mask the real expansion
  * error that follows, so every problem is warned and swallowed.
  */
-const rollbackFailedChapterExpansion = (chapterDir: string, chapterIndex: number): void => {
+const rollbackFailedChapterExpansion = (
+    chapterDir: string,
+    chapterIndex: number,
+    operation: ExpansionOperation
+): void => {
     const paddedNumber = String(chapterIndex + 1).padStart(3, '0');
     const chapterFilePath = path.join(chapterDir, `chapter-${paddedNumber}.md`);
     const chapterJsonPath = path.join(chapterDir, `chapter-${paddedNumber}.json`);
+    operation.completed = true;
     try {
         if (!fs.existsSync(chapterJsonPath)) return;
         const chapterJson: Record<string, any> = JSON.parse(fs.readFileSync(chapterJsonPath, 'utf-8'));
-        if (!Array.isArray(chapterJson.revisions)) return;
-
-        // Pop trailing streaming entries (generationTimeMs === 0 marks a
-        // not-yet-finalized progressive write from THIS failed expansion).
-        while (
-            chapterJson.revisions.length > 0 &&
-            typeof chapterJson.revisions[chapterJson.revisions.length - 1].generationTimeMs === 'number' &&
-            chapterJson.revisions[chapterJson.revisions.length - 1].generationTimeMs === 0
-        ) {
-            chapterJson.revisions.pop();
+        // Migrate legacy fields before removing only this operation's own
+        // placeholders. Copied streaming entries are not in the operation set
+        // and therefore survive both same-model and different-model failures.
+        const revisions = migrateChapterRevisions(chapterJson);
+        discardLegacyChapterFields(chapterJson);
+        reconcileOwnedPlaceholders(revisions, operation, chapterJsonPath);
+        // Reconciliation above used the original registration order. Remove this
+        // operation from remapping now so its stale indexes remain inspectable,
+        // while every other active operation shifts with the splice.
+        unregisterExpansionOperation(chapterJsonPath, operation);
+        const operationIndexes = [...operation.streamingRevisionIndexes].sort((a, b) => b - a);
+        for (const index of operationIndexes) {
+            if (revisions[index]?.generationTimeMs === 0) {
+                remapExpansionOperations(chapterJsonPath, index);
+                revisions.splice(index, 1);
+            }
         }
+        chapterJson.revisions = revisions;
         fs.writeFileSync(chapterJsonPath, JSON.stringify(chapterJson, null, 2), 'utf-8');
 
-        // Restore the .md from the latest surviving finalized revision, or
-        // remove it when the chapter is back to plotlines-only.
-        const latest = chapterJson.revisions[chapterJson.revisions.length - 1];
-        if (latest && typeof latest.content === 'string' && latest.content.length > 0) {
+        // Restore the markdown from the latest surviving finalized revision;
+        // copied streaming partials must not become the restored mirror.
+        const latest = [...revisions]
+            .reverse()
+            .find(
+                (revision) =>
+                    // Legacy finalized entries may have no timing; explicit
+                    // zero streaming placeholders never restore the mirror.
+                    isChapterRevisionFinalized(revision) && revision.content.length > 0
+            );
+        if (latest) {
             const restoreTitle =
                 typeof chapterJson.title === 'string' && chapterJson.title.length > 0
                     ? chapterJson.title
@@ -165,6 +550,8 @@ const rollbackFailedChapterExpansion = (chapterDir: string, chapterIndex: number
         }
     } catch (err) {
         console.warn(`[rollback] Failed to roll back chapter ${chapterIndex + 1} streaming state: ${err}`);
+    } finally {
+        unregisterExpansionOperation(chapterJsonPath, operation);
     }
 };
 
@@ -184,7 +571,7 @@ const rollbackFailedChapterExpansion = (chapterDir: string, chapterIndex: number
  *                            terminate instead of proceeding on broken content
  * @returns The expanded title and content
  */
-export const expandChapter = async (opts: {
+const expandChapterInternal = async (opts: {
     client: ReturnType<typeof createStoryClient>;
     appending: string[];
     chapterDir: string;
@@ -193,8 +580,18 @@ export const expandChapter = async (opts: {
     chapterIndex: number;
     request: string;
     minWords?: number;
+    // Resolved logical model id for every progressive/final revision. Callers
+    // pass the model from their operation client so plotline and expansion
+    // selections remain independent.
+    model?: string;
+    // Optional explicit ownership state for callers that coordinate finalization.
+    operation?: ExpansionOperation;
 }): Promise<ExpandChapterResult> => {
     const { client, appending, chapterDir, assertStoryExists, chapterNumber, chapterIndex, request, minWords } = opts;
+    const model = opts.model ?? resolveStoryClientModel(client);
+    const operation: ExpansionOperation = opts.operation ?? { streamingRevisionIndexes: new Set<number>() };
+    operation.completed = false;
+    operation.ownershipConflict = false;
 
     let title: string = `Chapter ${chapterNumber}`;
     let content: string = '';
@@ -306,6 +703,7 @@ export const expandChapter = async (opts: {
                         content: Type.String({ description: 'the content of the expanded chapter' })
                     }),
                     onUpdate: async (rawContent: string) => {
+                        if (operation.completed || operation.ownershipConflict) return;
                         const now = Date.now();
                         if (now - chapterProgressiveLastWrite < PROGRESSIVE_BUFFER_MS) return;
                         const parsed = jsonComplete(rawContent);
@@ -347,29 +745,37 @@ export const expandChapter = async (opts: {
                                 if (fs.existsSync(chapterJsonPath)) {
                                     chapterJson = JSON.parse(fs.readFileSync(chapterJsonPath, 'utf-8'));
                                 }
-                                if (!Array.isArray(chapterJson.revisions)) {
-                                    chapterJson.revisions = [];
-                                }
+                                // Migrate legacy history/result before creating the
+                                // revisions array, otherwise they would be hidden by
+                                // the new empty array on the final write.
+                                chapterJson.revisions = migrateChapterRevisions(chapterJson);
+                                discardLegacyChapterFields(chapterJson);
                                 const progressiveWordCount = progressiveContent.split(/\s+/).filter(Boolean).length;
-                                // Check if the last entry is an in-progress streaming entry
-                                // (generationTimeMs === 0 marks it as not-yet-finalized).
-                                const lastIdx = chapterJson.revisions.length - 1;
-                                const lastRev = lastIdx >= 0 ? chapterJson.revisions[lastIdx] : null;
-                                const isStreamingEntry =
-                                    lastRev &&
-                                    typeof lastRev.generationTimeMs === 'number' &&
-                                    lastRev.generationTimeMs === 0;
-                                if (isStreamingEntry) {
-                                    // Update the existing streaming entry in place
-                                    chapterJson.revisions[lastIdx].content = progressiveContent;
-                                    chapterJson.revisions[lastIdx].wordCount = progressiveWordCount;
+                                // Only an index explicitly owned by this operation can
+                                // be updated. Copied streaming entries, including
+                                // same-model ones, always remain untouched.
+                                reconcileOwnedPlaceholders(chapterJson.revisions, operation, chapterJsonPath);
+                                const operationIndexes = [...operation.streamingRevisionIndexes].sort((a, b) => b - a);
+                                const streamingIndex = operationIndexes.find(
+                                    (index) => chapterJson.revisions[index]?.generationTimeMs === 0
+                                );
+                                if (streamingIndex !== undefined) {
+                                    const revision = chapterJson.revisions[streamingIndex];
+                                    revision.content = progressiveContent;
+                                    revision.wordCount = progressiveWordCount;
+                                    if (model) revision.model = model;
+                                    operationSnapshots(operation).set(streamingIndex, snapshotRevision(revision));
                                 } else {
-                                    // Append a new streaming entry
-                                    chapterJson.revisions.push({
+                                    const index = chapterJson.revisions.length;
+                                    const revision: StoredChapterRevision = {
                                         content: progressiveContent,
                                         wordCount: progressiveWordCount,
-                                        generationTimeMs: 0
-                                    });
+                                        generationTimeMs: 0,
+                                        ...(model ? { model } : {})
+                                    };
+                                    chapterJson.revisions.push(revision);
+                                    operation.streamingRevisionIndexes.add(index);
+                                    operationSnapshots(operation).set(index, snapshotRevision(revision));
                                 }
                                 fs.writeFileSync(chapterJsonPath, JSON.stringify(chapterJson, null, 2), 'utf-8');
                             } catch (err) {
@@ -474,14 +880,13 @@ export const expandChapter = async (opts: {
     // into the NEXT chapter's context, producing a chain of broken chapters.
     //
     // Two terminal outcomes (both roll back the progressive streaming state
-    // first, via rollbackFailedChapterExpansion above, so the failed chapter
-    // returns to a clean, expandable state):
+    // first, via the expandChapter wrapper's rollbackFailedChapterExpansion
+    // call, so the failed chapter returns to a clean, expandable state):
     //   1. Empty content — every attempt errored/timed out (the catch block
     //      resets content='').
     //   2. Non-empty but sub-minimum content (below minWords) — quality gate
     //      failure after the retry budget.
     if (typeof content !== 'string' || content.length === 0) {
-        rollbackFailedChapterExpansion(chapterDir, chapterIndex);
         throw new Error(
             `Chapter ${chapterNumber} expansion failed after ${attempts} attempt(s) ` +
                 `(retry budget MAX_EXPAND_ATTEMPTS=${MAX_EXPAND_ATTEMPTS} exhausted)`
@@ -490,15 +895,42 @@ export const expandChapter = async (opts: {
     // Quality gate: sub-minimum (but non-empty) content is now a FAILURE, not
     // a best-effort keep. Same terminal treatment as the empty-content case.
     if (minWords && wordCount < minWords) {
-        rollbackFailedChapterExpansion(chapterDir, chapterIndex);
         throw new Error(
             `Chapter ${chapterNumber} expansion produced only ${wordCount} words (minimum: ${minWords}) ` +
                 `after ${attempts} attempt(s) (retry budget MAX_EXPAND_ATTEMPTS=${MAX_EXPAND_ATTEMPTS} exhausted)`
         );
     }
 
-    // Return expanded content so the caller can update appending[]
-    return { title, content };
+    // Return expanded content so the caller can update appending[]. Attach the
+    // operation non-enumerably so finalization can distinguish this operation's
+    // placeholder without changing the public result shape.
+    const expandedResult: ExpandChapterResult = { title, content };
+    Object.defineProperty(expandedResult, 'operation', { value: operation, enumerable: false });
+    return expandedResult;
+};
+
+/**
+ * Own the operation registry for the entire expansion lifetime. The inner
+ * function handles retries; this wrapper also catches exceptional exits from
+ * story/abort assertions and filesystem setup that occur outside its retry
+ * catch. A successful return intentionally stays registered until the caller
+ * finalizes the result with writeChapterFiles.
+ */
+export const expandChapter = async (
+    opts: Parameters<typeof expandChapterInternal>[0]
+): Promise<ExpandChapterResult> => {
+    const operation: ExpansionOperation = opts.operation ?? { streamingRevisionIndexes: new Set<number>() };
+    const paddedNumber = String(opts.chapterIndex + 1).padStart(3, '0');
+    const chapterJsonPath = path.join(opts.chapterDir, `chapter-${paddedNumber}.json`);
+    registerExpansionOperation(chapterJsonPath, operation);
+    try {
+        return await expandChapterInternal({ ...opts, operation });
+    } catch (error) {
+        // Every exceptional exit rolls back owned partials and unregisters the
+        // operation, including assertions between retry attempts.
+        rollbackFailedChapterExpansion(opts.chapterDir, opts.chapterIndex, operation);
+        throw error;
+    }
 };
 
 /**
@@ -508,16 +940,17 @@ export const buildExpandRequest = (chapterNumber: string, chapterTitle: string):
     return [
         '> As the world best-selling novel author, you must do the followings:',
         `- Expand the chapter "${chapterNumber}: ${chapterTitle}", using the plotpoints provided for the chapter.`,
-        '- You must follow each of the plotpoint beat for beat without deviations.',
-        '- Make sure the expanded chapter is in highly graphical explicit details',
-        '- Describe everything in slow-paced vivid imagery. Expand on every details.',
+        '- You must follow each of the plotpoint provided beat for beat while filling in the blanks.',
+        '- Make sure every event in the expanded chapter are written in highly graphical explicit details!',
+        '- Describe everything in a slow-paced vivid imagery. Expand on every single detail without skipping or glossing over.',
         '- Do not output a wall of text! Must use short and long paragraphs, putting emphasis on dialogues and descriptions',
-        '- Must be written in active voice. Dialogue-driven story like Japanese Light Novels. Show the story, do not tell it!',
-        `- Must be at least the minimum of ${TARGET_WORD_COUNT_PROMPT} each chapter.`,
-        '- The chapter must starts from the first plotpoint',
-        '- The chapter must not contains plotpoints from different chapters',
+        '- Must be written in active tone of voice. Dialogue-driven story.',
+        '- Always show the story, do not tell it! Every action described in full sensory details, including sounds.',
+        `- The chapter must be a minimum of ${TARGET_WORD_COUNT_PROMPT} words!`,
+        '- The chapter must starts from the first plotpoint provided',
+        '- The chapter must NOT contains plotpoints from different chapters',
         '- Do not include events that had not happened yet in the chapter',
-        '- The chapter must ends with the last plotpoint'
+        '- The chapter must ends with the last plotpoint provided'
     ].join('\n');
 };
 
@@ -581,7 +1014,7 @@ export const decrementPlotpointChapterCompleted = (databaseDir: string): void =>
  */
 export const readPlotpointData = (
     databaseDir: string
-): { number: string; title: string; plotpoints: string[] }[] | null => {
+): { number: string; title: string; plotpoints: string[]; model?: string }[] | null => {
     const plotpointJsonPath = path.join(databaseDir, 'plotpoint.json');
 
     if (!fs.existsSync(plotpointJsonPath)) {
@@ -698,6 +1131,10 @@ export const writeChapterPayload = (opts: {
     plotpoints: string[];
     contextAppending: string[];
     request: string;
+    // Fork copies already-expanded source payloads before re-expanding them.
+    // Preserve those copied revisions (including their model metadata) while
+    // refreshing the skeleton context; ordinary skeleton writes stay empty.
+    preserveRevisions?: boolean;
 }): void => {
     const {
         chapterDir,
@@ -713,6 +1150,15 @@ export const writeChapterPayload = (opts: {
 
     const paddedNumber = String(chapterIndex + 1).padStart(3, '0');
     const chapterJsonPath = path.join(chapterDir, `chapter-${paddedNumber}.json`);
+
+    // Fork's copied payload is the only skeleton input that already contains
+    // revisions or legacy history/result data. Migrate all of them before the
+    // skeleton replaces the legacy shape, retaining every stored model id.
+    const preservedRevisions: StoredChapterRevision[] = [];
+    if (opts.preserveRevisions) {
+        const existing = readChapterPayload(chapterDir, chapterIndex);
+        if (existing) preservedRevisions.push(...migrateChapterRevisions(existing));
+    }
 
     // Skeleton payload — all context needed for re-expansion is present.
     // Content lives exclusively in revisions[] — no deprecated result object,
@@ -733,7 +1179,7 @@ export const writeChapterPayload = (opts: {
             systemInstructions: KIMIK2_INSTRUCTIONS,
             openingMessage: KIMIK2_OPENING
         },
-        revisions: [] as Array<{ content: string; wordCount: number; generationTimeMs: number }>
+        revisions: preservedRevisions
     };
 
     fs.mkdirSync(chapterDir, { recursive: true });
@@ -762,6 +1208,13 @@ export const writeChapterFiles = (opts: {
     request: string;
     result: ExpandChapterResult;
     generationTimeMs: number;
+    // Logical model id for the newly created/finalized revision. Optional only
+    // for legacy callers; all generation flows pass their resolved operation
+    // model explicitly.
+    model?: string;
+    // Explicit operation ownership for the progressive placeholder, when the
+    // caller has it. Results returned by expandChapter carry the same state.
+    operation?: ExpansionOperation;
 }): void => {
     const {
         chapterDir,
@@ -774,15 +1227,14 @@ export const writeChapterFiles = (opts: {
         contextAppending,
         request,
         result,
-        generationTimeMs
+        generationTimeMs,
+        model,
+        operation: suppliedOperation
     } = opts;
 
     const paddedNumber = String(chapterIndex + 1).padStart(3, '0');
 
-    // Write the readable markdown file (latest expansion only — for filesystem viewing)
     const chapterFilePath = path.join(chapterDir, `chapter-${paddedNumber}.md`);
-    fs.writeFileSync(chapterFilePath, `## ${result.title}\n\n${result.content}`, 'utf-8');
-    console.log(`Chapter markdown written to ${chapterFilePath}`);
 
     // Read the existing JSON payload to preserve expansion revisions.
     // Content lives exclusively in revisions[]. The deprecated result object,
@@ -790,93 +1242,141 @@ export const writeChapterFiles = (opts: {
     // Also supports reading legacy history[], result, expansion, and
     // generationTimeMs entries from older files for migration.
     const chapterJsonPath = path.join(chapterDir, `chapter-${paddedNumber}.json`);
-    let revisions: Array<{ content: string; wordCount: number; generationTimeMs: number }> = [];
+    const explicitOperation = suppliedOperation ?? result.operation;
+    const activeOperations = activeOperationsForChapter(chapterJsonPath);
+    if (!explicitOperation && activeOperations.length > 1) {
+        // A fresh result cannot identify which of several concurrent operations
+        // owns its placeholder. Fail closed without deleting or replacing either
+        // operation's partial, and retire the ambiguous operations.
+        for (const activeOperation of activeOperations) {
+            activeOperation.ownershipConflict = true;
+            activeOperation.completed = true;
+            unregisterExpansionOperation(chapterJsonPath, activeOperation);
+        }
+        return;
+    }
+    const operation = explicitOperation ?? unambiguousExpansionOperation(chapterJsonPath);
     try {
-        if (fs.existsSync(chapterJsonPath)) {
-            const existing = JSON.parse(fs.readFileSync(chapterJsonPath, 'utf-8'));
-            // Read from revisions[] format
-            if (Array.isArray(existing.revisions)) {
-                revisions = existing.revisions;
+        let revisions: StoredChapterRevision[] = [];
+        try {
+            if (fs.existsSync(chapterJsonPath)) {
+                const existing = JSON.parse(fs.readFileSync(chapterJsonPath, 'utf-8'));
+                // Always migrate legacy history/result/expansion before using the
+                // revisions array; progressive writers may already have created an
+                // empty array and must not hide those legacy entries.
+                revisions = migrateChapterRevisions(existing);
             }
-            // Legacy: migrate history[] entries to revisions format
-            else if (Array.isArray(existing.history)) {
-                revisions = existing.history.map((h: any) => ({
-                    content: h.content ?? '',
-                    wordCount: typeof h.wordCount === 'number' ? h.wordCount : 0,
-                    generationTimeMs: typeof h.generationTimeMs === 'number' ? h.generationTimeMs : 0
-                }));
+        } catch {
+            // Corrupted or unreadable — start with fresh revisions
+        }
+
+        if (operation?.completed) {
+            // A completed/rolled-back operation must never consume its stale partial
+            // through a later legacy write.
+            unregisterExpansionOperation(chapterJsonPath, operation);
+            return;
+        }
+        if (!explicitOperation && operation && model) {
+            const operationModels = new Set<string>();
+            for (const index of operation.streamingRevisionIndexes) {
+                const revisionModel = operation.placeholderSnapshots?.get(index)?.model ?? revisions[index]?.model;
+                if (typeof revisionModel === 'string' && revisionModel.length > 0) operationModels.add(revisionModel);
             }
-            // Legacy: migrate result into revisions if no streaming entry exists
-            // (result existed in older chapter files before the revisions-only switch)
-            if (existing.result && typeof existing.result.content === 'string' && existing.result.content.length > 0) {
-                const lastRev = revisions.length > 0 ? revisions[revisions.length - 1] : null;
-                const hasStreamingEntry = lastRev && lastRev.generationTimeMs === 0;
-                if (!hasStreamingEntry) {
-                    revisions.push({
-                        content: existing.result.content,
-                        wordCount: typeof existing.expansion?.wordCount === 'number' ? existing.expansion.wordCount : 0,
-                        generationTimeMs: typeof existing.generationTimeMs === 'number' ? existing.generationTimeMs : 0
-                    });
-                }
+            if (operationModels.size > 0 && !operationModels.has(model)) {
+                // The sole active operation does not match the fresh result's model;
+                // treating it as a fallback would still be a cross-finalization.
+                operation.ownershipConflict = true;
             }
         }
-    } catch {
-        // Corrupted or unreadable — start with fresh revisions
+
+        // Check if this chapter was previously incomplete (no finalized revisions).
+        // If so, this write transitions it to "complete" and we need to increment
+        // the chapterCompleted counter in plotpoint.json.
+        const wasPreviouslyComplete = revisions.some(isChapterRevisionFinalized);
+
+        // Only a placeholder explicitly owned by this operation may be finalized.
+        // Copied/legacy streaming entries, even with the same model, are preserved;
+        // without an owned placeholder the new finalized revision is appended.
+        if (operation) reconcileOwnedPlaceholders(revisions, operation, chapterJsonPath);
+        if (operation?.ownershipConflict) {
+            // Fail closed: leave every partial untouched and do not append a final
+            // revision for an operation whose ownership could not be established.
+            operation.completed = true;
+            unregisterExpansionOperation(chapterJsonPath, operation);
+            return;
+        }
+        const operationIndexes = operation ? [...operation.streamingRevisionIndexes].sort((a, b) => b - a) : [];
+        const streamingIndex = operationIndexes.find((index) => revisions[index]?.generationTimeMs === 0);
+        const placeholderModel =
+            streamingIndex !== undefined && typeof revisions[streamingIndex]?.model === 'string'
+                ? revisions[streamingIndex].model
+                : undefined;
+        const revisionModel = model || placeholderModel;
+        const newRevision: StoredChapterRevision = {
+            content: result.content,
+            wordCount: result.content.split(' ').length,
+            generationTimeMs,
+            ...(revisionModel ? { model: revisionModel } : {})
+        };
+        if (streamingIndex !== undefined) {
+            // Finalize this operation's placeholder, then remove any other partial
+            // placeholders from failed attempts without touching copied entries.
+            revisions[streamingIndex] = newRevision;
+            if (operation) operationSnapshots(operation).delete(streamingIndex);
+            for (const index of operationIndexes) {
+                if (index !== streamingIndex && revisions[index]?.generationTimeMs === 0) {
+                    remapExpansionOperations(chapterJsonPath, index);
+                    revisions.splice(index, 1);
+                }
+            }
+        } else {
+            revisions.push(newRevision);
+        }
+        if (operation) operation.completed = true;
+
+        // If this chapter just became complete for the first time, increment the
+        // chapterCompleted counter in plotpoint.json. This avoids the list endpoint
+        // having to scan every chapter JSON file to count completions.
+        if (!wasPreviouslyComplete) {
+            const databaseDir = path.dirname(chapterDir);
+            incrementPlotpointChapterCompleted(databaseDir);
+        }
+
+        // Write the full payload JSON file — revisions[] is the sole source of truth.
+        // No deprecated result object, no expansion, no top-level generationTimeMs.
+        const chapterPayload = {
+            storyId,
+            storyline,
+            chapterCount,
+            chapterNumber,
+            chapterIndex,
+            title: result.title,
+            plotpoints: Array.isArray(plotpoints) ? plotpoints : [],
+            context: {
+                appending: contextAppending,
+                request
+            },
+            config: {
+                systemInstructions: KIMIK2_INSTRUCTIONS,
+                openingMessage: KIMIK2_OPENING
+            },
+            revisions
+        };
+        fs.writeFileSync(chapterJsonPath, JSON.stringify(chapterPayload, null, 2), 'utf-8');
+        // Write the readable mirror only after the JSON finalization succeeds.
+        fs.writeFileSync(chapterFilePath, `## ${result.title}\n\n${result.content}`, 'utf-8');
+        console.log(`Chapter markdown written to ${chapterFilePath}`);
+        if (operation) unregisterExpansionOperation(chapterJsonPath, operation);
+        console.log(`Chapter payload written to ${chapterJsonPath} (revisions: ${revisions.length} total)`);
+    } catch (error) {
+        // Finalization is terminal too: clean up the registry and roll back any
+        // remaining owned partial if a filesystem or reconciliation write fails.
+        if (operation) rollbackFailedChapterExpansion(chapterDir, chapterIndex, operation);
+        throw error;
+    } finally {
+        if (operation) {
+            operation.completed = true;
+            unregisterExpansionOperation(chapterJsonPath, operation);
+        }
     }
-
-    // Check if this chapter was previously incomplete (no finalized revisions).
-    // If so, this write transitions it to "complete" and we need to increment
-    // the chapterCompleted counter in plotpoint.json.
-    const wasPreviouslyComplete = revisions.some(
-        (r: { generationTimeMs?: number }) => typeof r.generationTimeMs === 'number' && r.generationTimeMs > 0
-    );
-
-    // Finalize the latest revision: if the last entry is a streaming entry
-    // (generationTimeMs === 0), update it in place with the final values.
-    // Otherwise, append as a new revision.
-    const newRevision = {
-        content: result.content,
-        wordCount: result.content.split(' ').length,
-        generationTimeMs
-    };
-    const lastIdx = revisions.length - 1;
-    const lastRev = lastIdx >= 0 ? revisions[lastIdx] : null;
-    if (lastRev && lastRev.generationTimeMs === 0) {
-        // Update the streaming entry with final values
-        revisions[lastIdx] = newRevision;
-    } else {
-        // Append as a new revision
-        revisions.push(newRevision);
-    }
-
-    // If this chapter just became complete for the first time, increment the
-    // chapterCompleted counter in plotpoint.json. This avoids the list endpoint
-    // having to scan every chapter JSON file to count completions.
-    if (!wasPreviouslyComplete) {
-        const databaseDir = path.dirname(chapterDir);
-        incrementPlotpointChapterCompleted(databaseDir);
-    }
-
-    // Write the full payload JSON file — revisions[] is the sole source of truth.
-    // No deprecated result object, no expansion, no top-level generationTimeMs.
-    const chapterPayload = {
-        storyId,
-        storyline,
-        chapterCount,
-        chapterNumber,
-        chapterIndex,
-        title: result.title,
-        plotpoints: Array.isArray(plotpoints) ? plotpoints : [],
-        context: {
-            appending: contextAppending,
-            request
-        },
-        config: {
-            systemInstructions: KIMIK2_INSTRUCTIONS,
-            openingMessage: KIMIK2_OPENING
-        },
-        revisions
-    };
-    fs.writeFileSync(chapterJsonPath, JSON.stringify(chapterPayload, null, 2), 'utf-8');
-    console.log(`Chapter payload written to ${chapterJsonPath} (revisions: ${revisions.length} total)`);
 };

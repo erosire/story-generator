@@ -34,15 +34,24 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { asHandlerMethod } from '@underload/service';
-import { DATABASE_BASE_DIR, ensureClients, MIN_WORDS_PER_CHAPTER, parseClientId, TARGET_WORD_COUNT_PROMPT } from './generation-config';
+import {
+    DATABASE_BASE_DIR,
+    ensureClients,
+    MIN_WORDS_PER_CHAPTER,
+    parseClientId,
+    TARGET_WORD_COUNT_PROMPT
+} from './generation-config';
 import {
     buildExpandRequest,
     buildExpansionContext,
     createStoryClient,
     decrementPlotpointChapterCompleted,
     expandChapter,
+    isChapterRevisionFinalized,
     readChapterPayload,
     readPlotpointData,
+    remapExpansionOperations,
+    resolveStoryClientModel,
     writeChapterFiles,
     writeChapterPayload
 } from './story-utils';
@@ -319,17 +328,18 @@ export const generationUpdateChapter = asHandlerMethod(async (_, parameters, var
         // Whether the deleted revision was the latest — decides the .md rewrite.
         // Whether the chapter was complete BEFORE the deletion — gates the
         // chapterCompleted decrement (mirrors the wasPreviouslyComplete gate in
-        // writeChapterFiles, which increments on first completion).
+        // writeChapterFiles). Missing timing is legacy-finalized; explicit zero
+        // remains an incomplete streaming placeholder.
         const wasLatest = targetRevisionIndex === existingRevisions.length - 1;
-        const wasComplete = existingRevisions.some(
-            (r) => typeof r?.generationTimeMs === 'number' && r.generationTimeMs > 0
-        );
-
-        existingRevisions.splice(targetRevisionIndex, 1);
-        (deletePayload as any).revisions = existingRevisions;
+        const wasComplete = existingRevisions.some(isChapterRevisionFinalized);
 
         const paddedDelete = String(deleteChapterIndex + 1).padStart(3, '0');
         const deleteJsonPath = path.join(chapterDir, `chapter-${paddedDelete}.json`);
+        // Keep every in-flight operation's numeric ownership aligned with the
+        // revision array before deleting an earlier entry.
+        remapExpansionOperations(deleteJsonPath, targetRevisionIndex);
+        existingRevisions.splice(targetRevisionIndex, 1);
+        (deletePayload as any).revisions = existingRevisions;
         fs.writeFileSync(deleteJsonPath, JSON.stringify(deletePayload, null, 2), 'utf-8');
 
         const deleteMdPath = path.join(chapterDir, `chapter-${paddedDelete}.md`);
@@ -427,17 +437,13 @@ export const generationUpdateChapter = asHandlerMethod(async (_, parameters, var
 
         // Whether the removed chapter was "complete" (had finalized revisions)
         // — gates the chapterCompleted decrement, mirroring the wasComplete
-        // rule of the deleteChapterIndex branch (generationTimeMs > 0 marks a
-        // finalized revision; streaming entries carry 0).
+        // rule of the deleteChapterIndex branch (the shared finalized predicate
+        // accepts missing legacy timing or > 0; streaming entries carry 0).
         const removedPayload = readChapterPayload(chapterDir, removeChapterIndex);
-        const removedRevisions: Array<{ generationTimeMs?: number }> = Array.isArray(
-            (removedPayload as any)?.revisions
-        )
+        const removedRevisions: Array<{ generationTimeMs?: number }> = Array.isArray((removedPayload as any)?.revisions)
             ? (removedPayload as any).revisions
             : [];
-        const wasComplete = removedRevisions.some(
-            (r) => typeof r?.generationTimeMs === 'number' && r.generationTimeMs > 0
-        );
+        const wasComplete = removedRevisions.some(isChapterRevisionFinalized);
 
         const previousChapterCount = chapters.length;
         const newChapterCount = previousChapterCount - 1;
@@ -868,6 +874,9 @@ export const reExpandChapter = async (options: {
     chapterDir: string;
     // Per-request LLM client id (validated in the handler). Absent → default client.
     clientId?: string;
+    // Optional already-resolved model id for auto-expand handoff. Manual PATCH
+    // calls omit it and resolve from this operation's own client below.
+    model?: string;
 }) => {
     const {
         storyId,
@@ -883,6 +892,10 @@ export const reExpandChapter = async (options: {
     // The per-request clientId is applied to the whole re-expansion chain so
     // every chapter touched by this PATCH is written by the same LLM client.
     const client = createStoryClient(options.clientId);
+    // One resolved id is shared by every chapter in this expansion chain.
+    // Auto-expand may supply the plotline's id explicitly; manual expansion
+    // resolves its own selected client here.
+    const model = options.model ?? resolveStoryClientModel(client, options.clientId);
 
     // Add the storyline to the conversation context
     client.user('You know the story I like');
@@ -925,7 +938,8 @@ export const reExpandChapter = async (options: {
             chapterNumber: currentChapterNumber,
             chapterIndex: currentIndex,
             request: currentRequest,
-            minWords: MIN_WORDS_PER_CHAPTER
+            minWords: MIN_WORDS_PER_CHAPTER,
+            model
         });
 
         // Clamp to >= 1ms: story-utils.ts uses generationTimeMs === 0 as the
@@ -946,7 +960,9 @@ export const reExpandChapter = async (options: {
             contextAppending: currentAppending,
             request: currentRequest,
             result,
-            generationTimeMs
+            generationTimeMs,
+            model,
+            operation: result.operation
         });
 
         console.log(
@@ -1076,14 +1092,14 @@ export const reExpandChapter = async (options: {
 const buildRewriteRequest = (chapterNumber: string, chapterTitle: string, rewriteContext: string): string => {
     return [
         '> As the world best selling novel writer, you must do the followings:',
-        `- Review the chapter "${chapterNumber}: ${chapterTitle}", understand the sequence of events completely`,
+        `- Review the chapter "${chapterNumber}: ${chapterTitle}", understand the sequence of events completely and logically`,
         `- ${rewriteContext}`,
         '- Use the full story summary and all the provided context to ensure consistency',
-        '- Write in highly graphical explicit details',
-        `- The chapter must be a minimum of ${TARGET_WORD_COUNT_PROMPT} words at least!`,
-        '- Describe everything in slow-paced vivid imagery. Expand on every details',
-        '- Do not output a wall of text! Use short and long paragraphs',
-        '- The chapter must be in active voice. Show the story in every vivid details, do not tell it!'
+        '- Always write every scene in highly graphical explicit details',
+        `- The chapter must be a minimum of ${TARGET_WORD_COUNT_PROMPT} words!`,
+        '- Describe everything in slow-paced vivid imagery. Expand on every single detail without skipping',
+        '- Do not output a wall of text! Use short and long paragraphs, keeping the reader engaged',
+        '- The chapter must always be in active tone of voice. Show the story in every vivid details, do not tell it!'
     ].join('\n');
 };
 
@@ -1128,6 +1144,9 @@ const rewriteChapterBg = async (options: {
     } = options;
 
     const client = createStoryClient(options.clientId);
+    // Rewrite has its own operation model; it does not alter the plotpoint
+    // chapter's original plotline model.
+    const model = resolveStoryClientModel(client, options.clientId);
 
     // Prime with storyline context (same as initial expansion)
     client.user('You know the story I like');
@@ -1148,7 +1167,8 @@ const rewriteChapterBg = async (options: {
         chapterNumber,
         chapterIndex,
         request,
-        minWords: MIN_WORDS_PER_CHAPTER
+        minWords: MIN_WORDS_PER_CHAPTER,
+        model
     });
 
     // Clamp to >= 1ms so a fast/mocked rewrite is never written with the
@@ -1172,7 +1192,9 @@ const rewriteChapterBg = async (options: {
         contextAppending: appending,
         request: originalRequest ?? request,
         result,
-        generationTimeMs
+        generationTimeMs,
+        model,
+        operation: result.operation
     });
 
     console.log(

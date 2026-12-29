@@ -305,7 +305,7 @@ export const useApiMethod: 'structure' | 'format' = 'structure';
 // The statically built default: key AND model id 'local/basalt'. Built at
 // module load from STANDARD_CLIENT (network-free clone), so resolveClient
 // always has a valid default even before ensureClients() runs.
-const DEFAULT_CLIENT_MODEL_ID = 'local/basalt';
+export const DEFAULT_CLIENT_MODEL_ID = 'local/basalt';
 
 /**
  * Sampling convention for one fetched model id. The /v1/models API reports

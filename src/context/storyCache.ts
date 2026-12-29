@@ -332,6 +332,9 @@ export type StoryFingerprintShape = {
         chapters?: Array<{
             chapterIndex?: number;
             expanded?: boolean;
+            // Plotpoint generation model and per-revision expansion models are
+            // part of the cached payload even when content/structure is unchanged.
+            model?: string;
             revisions?: unknown[];
         }>;
     } | null;
@@ -347,6 +350,8 @@ export type StoryFingerprintShape = {
 //   - revision content is never mutated in place: revisions are only added
 //     (expand/rewrite) or removed (delete), which changes the per-chapter
 //     revision counts captured in `structure`;
+//   - plotpoint/revision model metadata is also captured in `structure`, so a
+//     response that differs only by a newly recorded model is not skipped;
 //   - everything else persisted is either tiny (carried in the head fields)
 //     or server-derived (status, chapterRequested/Completed).
 // Stringifying this compact tuple is O(entry metadata), never O(chapter
@@ -354,9 +359,20 @@ export type StoryFingerprintShape = {
 // both tiers skip on a no-change poll tick.
 export const storyCacheFingerprint = (entry: StoryFingerprintShape): string => {
     const chapters = entry.data?.chapters ?? [];
-    const structure = chapters
-        .map((ch) => `${ch.chapterIndex ?? ''}:${ch.expanded ? 1 : 0}:${ch.revisions?.length ?? 0}`)
-        .join(',');
+    // JSON-encode only the small structural/metadata tuple, never chapter
+    // content. Model ids are included separately for the chapter (plotpoints)
+    // and every revision (expansion/rewrite), preserving legacy `null` slots.
+    const structure = JSON.stringify(
+        chapters.map((ch) => [
+            ch.chapterIndex ?? null,
+            ch.expanded ? 1 : 0,
+            ch.revisions?.length ?? 0,
+            ch.model ?? null,
+            (ch.revisions ?? []).map(
+                (revision) => (revision as { model?: string } | null | undefined)?.model ?? null
+            )
+        ])
+    );
     return [
         entry.lastUpdatedAt ?? '',
         entry.lastActionedAt ?? '',

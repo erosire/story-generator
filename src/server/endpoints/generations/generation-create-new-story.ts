@@ -22,6 +22,7 @@ import {
     callStructured,
     createStoryClient,
     expandChapter,
+    resolveStoryClientModel,
     writeChapterFiles,
     writeChapterPayload
 } from './story-utils';
@@ -92,6 +93,9 @@ const generateStory = async (options: {
     // options.clientId selects the LLM client from the request payload — absent
     // id falls back to the default (CLIENT) inside resolveClient.
     const client = createStoryClient(options.clientId);
+    // Resolve once from the actual client so every plotpoint entry records the
+    // logical model used by this operation, including the default fallback.
+    const model = resolveStoryClientModel(client, options.clientId);
 
     // Helper: check if story folder still exists (user may have deleted the story)
     // AND whether the user requested a job termination (dashboard Terminate
@@ -156,7 +160,7 @@ const generateStory = async (options: {
     // chapter currently being generated; accepted chapters stay put. A failed
     // generation therefore retains every usable chapter instead of an empty
     // array (markStoryFailed writes this array verbatim).
-    const chapters: Array<{ number: string; title: string; plotpoints: string[] }> = [];
+    const chapters: Array<{ number: string; title: string; plotpoints: string[]; model?: string }> = [];
     let plotAttempts = 0;
 
     // Once failure is committed, every late callback from the failed LLM call
@@ -205,7 +209,8 @@ const generateStory = async (options: {
         const partialChapter = {
             number: String(chapterIndex + 1),
             title: String(parsed.title ?? ''),
-            plotpoints: Array.isArray(parsed.plotpoints) ? parsed.plotpoints : []
+            plotpoints: Array.isArray(parsed.plotpoints) ? parsed.plotpoints : [],
+            model
         };
 
         // Merge the streaming chapter into its slot so markStoryFailed
@@ -371,10 +376,11 @@ const generateStory = async (options: {
             storyName,
             storyline,
             chapterCount,
-            chapters: chapters.map(({ number, title, plotpoints }) => ({
+            chapters: chapters.map(({ number, title, plotpoints, model: chapterModel }) => ({
                 number,
                 title,
-                plotpoints: Array.isArray(plotpoints) ? plotpoints : []
+                plotpoints: Array.isArray(plotpoints) ? plotpoints : [],
+                ...(chapterModel ? { model: chapterModel } : {})
             })),
             status: 'failed',
             validation: { valid: false, reason, attempt: plotAttempts },
@@ -433,10 +439,11 @@ const generateStory = async (options: {
             storyName,
             storyline,
             chapterCount,
-            chapters: chapters.map(({ number, title, plotpoints }) => ({
+            chapters: chapters.map(({ number, title, plotpoints, model: chapterModel }) => ({
                 number,
                 title,
-                plotpoints: Array.isArray(plotpoints) ? plotpoints : []
+                plotpoints: Array.isArray(plotpoints) ? plotpoints : [],
+                ...(chapterModel ? { model: chapterModel } : {})
             })),
             validation: validationStatus ?? { valid: 'pending', attempt: 0, reason: 'initial response' },
             createdAt,
@@ -508,7 +515,7 @@ const generateStory = async (options: {
             '> Do not include plotpoints or events that belong to any other chapter'
         ].join('\n');
 
-        let acceptedChapter: { number: string; title: string; plotpoints: string[] } | null = null;
+        let acceptedChapter: { number: string; title: string; plotpoints: string[]; model?: string } | null = null;
         let chapterFailureReason = `chapter ${chapterLabel} plotpoint generation produced no usable response`;
 
         // 1 initial attempt + up to MAX_PLOT_ATTEMPTS retries for THIS chapter.
@@ -560,7 +567,8 @@ const generateStory = async (options: {
             const normalized = {
                 number: String(chapterLabel),
                 title: String(response.title ?? ''),
-                plotpoints: Array.isArray(response.plotpoints) ? response.plotpoints : []
+                plotpoints: Array.isArray(response.plotpoints) ? response.plotpoints : [],
+                model
             };
 
             // Preserve the latest attempt (accepted or not) under the chapter's
@@ -629,7 +637,16 @@ const generateStory = async (options: {
                     {
                         id: `call_plotpoint_chapter_${chapterLabel}`,
                         type: 'function',
-                        function: { name: 'respond', arguments: JSON.stringify(acceptedChapter) }
+                        // Plotpoint provenance is persistence metadata, not part
+                        // of the model's conversation tool-call payload.
+                        function: {
+                            name: 'respond',
+                            arguments: JSON.stringify({
+                                number: acceptedChapter.number,
+                                title: acceptedChapter.title,
+                                plotpoints: acceptedChapter.plotpoints
+                            })
+                        }
                     }
                 ]
             })
@@ -744,7 +761,10 @@ const generateStory = async (options: {
                 // Same resolved clientId the plotline used — createStoryClient
                 // resolves it inside the chain (same model, R3). Absent id →
                 // the default client, identical to the plotline fallback.
-                clientId: options.clientId
+                clientId: options.clientId,
+                // Reuse the exact resolved id from the plotline client so the
+                // auto-expanded revisions and plotpoint entries cannot diverge.
+                model
             });
             console.log(`Auto-expand chain complete for storyId: ${storyId} (${chainChapterCount} chapter(s) expanded)`);
         }
@@ -832,7 +852,8 @@ const generateStory = async (options: {
             chapterNumber: number,
             chapterIndex: index,
             request,
-            minWords: MIN_WORDS_PER_CHAPTER
+            minWords: MIN_WORDS_PER_CHAPTER,
+            model
         });
 
         // Clamp to >= 1ms so a fast/mocked expansion is never persisted with
@@ -851,7 +872,9 @@ const generateStory = async (options: {
             contextAppending: contextSnapshot,
             request,
             result,
-            generationTimeMs
+            generationTimeMs,
+            model,
+            operation: result.operation
         });
 
         // Restore older expanded chapters back to their plotpoint summaries.

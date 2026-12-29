@@ -17,9 +17,12 @@ import { MIN_WORDS_PER_CHAPTER, PREVIOUS_EXPANDED_CHAPTERS, STORY_REQUEST_MESSAG
 import {
     createStoryClient,
     expandChapter,
+    isChapterRevisionFinalized,
     buildExpandRequest,
     readChapterPayload,
     readPlotpointData,
+    migrateChapterRevisions,
+    resolveStoryClientModel,
     writeChapterPayload,
     writeChapterFiles
 } from './story-utils';
@@ -90,18 +93,22 @@ export const forkStory = async (options: ForkStoryOptions) => {
     // revisions). This sets the initial chapterCompleted so the list endpoint
     // doesn't need to scan chapter files.
     let copiedCompletedCount = 0;
-    for (let i = 0; i < chapterIndex; i++) {
+    // Fork preserves revisions in every copied payload, including chapters at
+    // and after the fork point. Count copied completions up front with the
+    // shared finalized predicate: missing timing is legacy-finalized and zero
+    // remains pending. Post-fork expansion increments only chapters that were
+    // pending before their new fork expansion.
+    for (let i = 0; i < plotpointChapters.length; i++) {
         const padded = String(i + 1).padStart(3, '0');
         const srcJson = path.join(sourceChapterDir, `chapter-${padded}.json`);
         if (fs.existsSync(srcJson)) {
             try {
                 const data = JSON.parse(fs.readFileSync(srcJson, 'utf-8'));
-                const revisions = data?.revisions;
-                if (
-                    Array.isArray(revisions) &&
-                    revisions.length > 0 &&
-                    revisions.some((r: any) => typeof r.content === 'string' && r.content.length > 0)
-                ) {
+                const revisions = migrateChapterRevisions(data);
+                // Copied finalized revisions (including timestamp-less legacy
+                // entries) count once. Explicit zero placeholders remain pending;
+                // post-fork expansion will increment a previously pending chapter.
+                if (revisions.length > 0 && revisions.some(isChapterRevisionFinalized)) {
                     copiedCompletedCount++;
                 }
             } catch {
@@ -174,6 +181,7 @@ export const forkStory = async (options: ForkStoryOptions) => {
     // Uses the per-request clientId when the caller supplied one, otherwise
     // falls back to the default client inside resolveClient.
     const client = createStoryClient(clientId);
+    const model = resolveStoryClientModel(client, clientId);
 
     // Prime the conversation with the story context
     client.user(STORY_REQUEST_MESSAGE);
@@ -239,7 +247,10 @@ export const forkStory = async (options: ForkStoryOptions) => {
             chapterNumber: number,
             plotpoints: Array.isArray(plotpoints) ? plotpoints : [],
             contextAppending: contextSnapshot,
-            request
+            request,
+            // The source payload was copied above; retain its revisions and
+            // model metadata while refreshing this fork chapter's context.
+            preserveRevisions: true
         });
 
         const expandStartMs = Date.now();
@@ -266,7 +277,8 @@ export const forkStory = async (options: ForkStoryOptions) => {
             chapterNumber: number,
             chapterIndex: i,
             request,
-            minWords: MIN_WORDS_PER_CHAPTER
+            minWords: MIN_WORDS_PER_CHAPTER,
+            model
         });
 
         // Clamp to >= 1ms so a fast/mocked fork expansion is never persisted
@@ -284,7 +296,9 @@ export const forkStory = async (options: ForkStoryOptions) => {
             contextAppending: contextSnapshot,
             request,
             result,
-            generationTimeMs
+            generationTimeMs,
+            model,
+            operation: result.operation
         });
 
         // Restore older expanded chapters back to plotpoint summaries.

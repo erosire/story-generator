@@ -52,7 +52,8 @@ import {
     buildAppendingFromChapters,
     callStructured,
     createStoryClient,
-    readChapterPayload
+    readChapterPayload,
+    resolveStoryClientModel
 } from './story-utils';
 // Abort signal from the job registry — a user-requested Terminate (PATCH
 // abortJob) must stop this background flow at its next checkpoint boundary.
@@ -126,7 +127,7 @@ export const appendStoryChapters = async (options: AppendStoryChaptersOptions) =
     // story deleted between handler validation and background start fails fast.
     const { databaseDir, meta } = validateAppendableStory(projectRoot, storyId);
     const storyline = meta.storyline;
-    const existingChapters: Array<{ number: string; title: string; plotpoints: string[] }> = meta.chapters;
+    const existingChapters: Array<{ number: string; title: string; plotpoints: string[]; model?: string }> = meta.chapters;
     const existingCount = existingChapters.length;
 
     // Read-only path into the chapter folder — the priming pass below reads
@@ -153,6 +154,7 @@ export const appendStoryChapters = async (options: AppendStoryChaptersOptions) =
     // then the story request + storyline, exactly like generateStory
     // (generation-create-new-story.ts:320-321) and forkStory (:176-180).
     const client = createStoryClient(clientId);
+    const model = resolveStoryClientModel(client, clientId);
     client.user(STORY_REQUEST_MESSAGE);
     client.assistant(storyline);
 
@@ -240,7 +242,10 @@ export const appendStoryChapters = async (options: AppendStoryChaptersOptions) =
     const appendedChapters = generatedChapters.map((ch, i) => ({
         number: String(existingCount + i + 1),
         title: ch.title || `Chapter ${existingCount + i + 1}`,
-        plotpoints: ch.plotpoints
+        plotpoints: ch.plotpoints,
+        // Only newly generated chapters receive this operation's model;
+        // existingChapters are spread through untouched below.
+        model
     }));
     const allChapters = [...existingChapters, ...appendedChapters];
     const totalChapterCount = existingCount + chapterCount;

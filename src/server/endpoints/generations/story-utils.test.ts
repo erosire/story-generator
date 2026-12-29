@@ -22,10 +22,10 @@
  * caller and feed its content into the NEXT chapter's context, producing
  * a chain of broken chapters. Before throwing, expandChapter rolls back
  * the progressive streaming state (rollbackFailedChapterExpansion):
- * trailing `generationTimeMs === 0` streaming revisions are stripped from
- * chapter-XXX.json, the previous finalized revision (if any) is kept, and
- * chapter-XXX.md is restored from it — or removed entirely when the
- * chapter is back to plotlines-only.
+ * operation-owned `generationTimeMs === 0` placeholders are stripped from
+ * chapter-XXX.json, while copied/pre-existing streaming and finalized revisions
+ * are kept. chapter-XXX.md is restored from the latest surviving finalized
+ * revision — or removed entirely when none remain.
  *
  * The generation-config module is mocked (same pattern as
  * generation-update-chapter.test.ts) so no real LLM client is built.
@@ -50,6 +50,7 @@ vi.mock('./generation-config', () => ({
     MIN_PLOTPOINTS_PER_CHAPTER: 10,
     REFUSAL_PATTERNS: ['I cannot fulfill'],
     DATABASE_BASE_DIR: 'storyboard',
+    DEFAULT_CLIENT_MODEL_ID: 'local/mock-default',
     CLIENT: {},
     CLIENTS: {},
     parseClientId: () => ({}),
@@ -61,8 +62,14 @@ vi.mock('@runtime/data/prompts', () => ({
     KIMIK2_OPENING: 'test opening'
 }));
 
-import { expandChapter } from './story-utils';
-import { MAX_EXPAND_ATTEMPTS } from './generation-config';
+import {
+    expandChapter,
+    remapExpansionOperations,
+    resolveStoryClientModel,
+    writeChapterFiles,
+    writeChapterPayload
+} from './story-utils';
+import { DEFAULT_CLIENT_MODEL_ID, MAX_EXPAND_ATTEMPTS } from './generation-config';
 
 // Isolated temp dir per test — expandChapter writes chapter-XXX.md per attempt.
 let tempRoot: string;
@@ -94,6 +101,29 @@ const baseOpts = (chapterDir: string, minWords: number) => ({
     request: '> Expand the chapter "1: Chapter One"',
     minWords
 });
+
+// Drives the abort checkpoint after a progressive placeholder has been written.
+const runAbortedExpansion = async (chapterDir: string) => {
+    const operation = { streamingRevisionIndexes: new Set<number>(), completed: false, ownershipConflict: false };
+    let abort = false;
+    const { client } = createClient(async (config: any) => {
+        await config.onUpdate?.(JSON.stringify({ title: 'Partial', content: 'partial' }));
+        abort = true;
+        return { response: { title: 'Short', content: 'x' } };
+    });
+    await expect(
+        expandChapter({
+            ...baseOpts(chapterDir, 2),
+            assertStoryExists: () => {
+                if (abort) throw new Error('abort');
+            },
+            client,
+            model: 'local/probe',
+            operation
+        })
+    ).rejects.toThrow('abort');
+    return operation;
+};
 
 // Seeds a skeleton chapter-XXX.json (as writeChapterPayload does at plotline
 // time) so rollbackFailedChapterExpansion has a payload to clean up.
@@ -159,41 +189,69 @@ describe('expandChapter retry budget (MAX_EXPAND_ATTEMPTS)', () => {
         expect(readChapterJson(chapterDir).revisions).toEqual([]);
     });
 
-    it('rolls back a streaming partial revision on failure while KEEPING the previous finalized revision', async () => {
-        // Simulates a failed RE-EXPAND: the chapter already has one finalized
-        // revision (generationTimeMs > 0), and the failed expansion left a
-        // streaming partial (generationTimeMs === 0) on top. Rollback must
-        // strip the streaming entry and restore the .md from the previous
-        // revision — the chapter stays expanded with its old content.
+    it('preserves copied streaming revisions during rollback', async () => {
         const previousRevision = {
             content: 'Previous good revision content.',
             wordCount: 4,
-            generationTimeMs: 4321
+            generationTimeMs: 4321,
+            model: 'local/previous'
         };
-        const streamingPartial = {
-            content: 'truncated partial output from the failed attempt',
-            wordCount: 8,
-            generationTimeMs: 0
+        const copiedStreamingRevision = {
+            content: 'copied partial output',
+            wordCount: 3,
+            generationTimeMs: 0,
+            model: 'local/copied'
         };
         const shortContent = 'word '.repeat(50);
         const { client, format } = createClient(() =>
             Promise.resolve({ response: { title: 'Short Chapter', content: shortContent } })
         );
         const chapterDir = newChapterDir();
-        seedChapterJson(chapterDir, [previousRevision, streamingPartial]);
+        seedChapterJson(chapterDir, [previousRevision, copiedStreamingRevision]);
 
-        await expect(expandChapter({ ...baseOpts(chapterDir, 100), client })).rejects.toThrow(
+        await expect(
+            expandChapter({ ...baseOpts(chapterDir, 100), client, model: 'local/new' })
+        ).rejects.toThrow(
             'Chapter 1 expansion produced only 51 words (minimum: 100) after 11 attempt(s) ' +
                 '(retry budget MAX_EXPAND_ATTEMPTS=10 exhausted)'
         );
         expect(format).toHaveBeenCalledTimes(11);
 
-        // Streaming entry stripped, previous finalized revision intact.
-        expect(readChapterJson(chapterDir).revisions).toEqual([previousRevision]);
-
-        // .md restored from the surviving revision (with the payload title).
+        // No progressive placeholder was created by this operation, so both
+        // pre-existing revisions and their models survive unchanged.
+        expect(readChapterJson(chapterDir).revisions).toEqual([previousRevision, copiedStreamingRevision]);
         const written = fs.readFileSync(path.join(chapterDir, 'chapter-001.md'), 'utf-8');
         expect(written).toBe(`## The Beginning\n\nPrevious good revision content.`);
+    });
+
+    it('removes only the failed operation progressive placeholder', async () => {
+        const previousRevision = {
+            content: 'previous finalized',
+            wordCount: 2,
+            generationTimeMs: 5,
+            model: 'local/previous'
+        };
+        const copiedStreamingRevision = {
+            content: 'copied streaming',
+            wordCount: 2,
+            generationTimeMs: 0,
+            model: 'local/copied'
+        };
+        const { client, format } = createClient(async (config: any) => {
+            await config.onUpdate?.(JSON.stringify({ title: 'Failed Partial', content: 'failed partial' }));
+            return { response: { title: 'Short Chapter', content: 'word '.repeat(50) } };
+        });
+        const chapterDir = newChapterDir();
+        seedChapterJson(chapterDir, [previousRevision, copiedStreamingRevision]);
+
+        await expect(
+            expandChapter({ ...baseOpts(chapterDir, 100), client, model: 'local/new' })
+        ).rejects.toThrow(
+            'Chapter 1 expansion produced only 51 words (minimum: 100) after 11 attempt(s) ' +
+                '(retry budget MAX_EXPAND_ATTEMPTS=10 exhausted)'
+        );
+        expect(format).toHaveBeenCalledTimes(11);
+        expect(readChapterJson(chapterDir).revisions).toEqual([previousRevision, copiedStreamingRevision]);
     });
 
     it('stops after the budget when every attempt rejects, and throws instead of returning empty content', async () => {
@@ -220,5 +278,618 @@ describe('expandChapter retry budget (MAX_EXPAND_ATTEMPTS)', () => {
 
         expect(format).toHaveBeenCalledTimes(1);
         expect(result).toEqual({ title: 'Long Chapter', content: longContent });
+    });
+
+    it('records the operation model on progressive revisions and preserves it during finalization', async () => {
+        const previousRevision = {
+            content: 'previous',
+            wordCount: 1,
+            generationTimeMs: 10,
+            model: 'local/original'
+        };
+        const { client } = createClient(async (config: any) => {
+            const content = 'progressive body';
+            await config.onUpdate?.(JSON.stringify({ title: 'Progressive Chapter', content }));
+            return { response: { title: 'Progressive Chapter', content } };
+        });
+        const chapterDir = newChapterDir();
+        seedChapterJson(chapterDir, [previousRevision]);
+
+        const result = await expandChapter({
+            ...baseOpts(chapterDir, 1),
+            client,
+            model: 'local/expander'
+        });
+
+        expect(readChapterJson(chapterDir).revisions).toEqual([
+            previousRevision,
+            { content: 'progressive body', wordCount: 2, generationTimeMs: 0, model: 'local/expander' }
+        ]);
+
+        writeChapterFiles({
+            chapterDir,
+            chapterIndex: 0,
+            storyId: 'test',
+            storyline: 'storyline',
+            chapterCount: 1,
+            chapterNumber: '1',
+            plotpoints: ['plot'],
+            contextAppending: ['context'],
+            request: 'request',
+            result: { title: 'Final Chapter', content: 'final body' },
+            generationTimeMs: 123,
+            model: 'local/expander'
+        });
+
+        expect(result).toEqual({ title: 'Progressive Chapter', content: 'progressive body' });
+        expect(readChapterJson(chapterDir).revisions).toEqual([
+            previousRevision,
+            { content: 'final body', wordCount: 2, generationTimeMs: 123, model: 'local/expander' }
+        ]);
+    });
+
+    it('keeps copied streaming revisions when finalizing a different-model operation', async () => {
+        const copiedStreamingRevision = {
+            content: 'copied partial',
+            wordCount: 2,
+            generationTimeMs: 0,
+            model: 'local/copied'
+        };
+        const { client } = createClient(async (config: any) => {
+            const content = 'new partial';
+            await config.onUpdate?.(JSON.stringify({ title: 'New Chapter', content }));
+            return { response: { title: 'New Chapter', content } };
+        });
+        const chapterDir = newChapterDir();
+        seedChapterJson(chapterDir, [copiedStreamingRevision]);
+
+        const result = await expandChapter({ ...baseOpts(chapterDir, 1), client, model: 'local/new' });
+        expect(readChapterJson(chapterDir).revisions).toEqual([
+            copiedStreamingRevision,
+            { content: 'new partial', wordCount: 2, generationTimeMs: 0, model: 'local/new' }
+        ]);
+
+        writeChapterFiles({
+            chapterDir,
+            chapterIndex: 0,
+            storyId: 'test',
+            storyline: 'storyline',
+            chapterCount: 1,
+            chapterNumber: '1',
+            plotpoints: ['plot'],
+            contextAppending: ['context'],
+            request: 'request',
+            result,
+            generationTimeMs: 50,
+            model: 'local/new'
+        });
+        expect(readChapterJson(chapterDir).revisions).toEqual([
+            copiedStreamingRevision,
+            { content: 'new partial', wordCount: 2, generationTimeMs: 50, model: 'local/new' }
+        ]);
+    });
+
+    it.each([
+        { copiedModel: 'local/copied', operationModel: 'local/new' },
+        { copiedModel: 'local/new', operationModel: 'local/new' }
+    ])(
+        'appends without replacing copied streaming revision $copiedModel when operation uses $operationModel',
+        async ({ copiedModel, operationModel }) => {
+            const copiedStreamingRevision = {
+                content: 'copied partial',
+                wordCount: 2,
+                generationTimeMs: 0,
+                model: copiedModel
+            };
+            const { client } = createClient(async () => ({
+                response: { title: 'Final Chapter', content: 'final body' }
+            }));
+            const chapterDir = newChapterDir();
+            seedChapterJson(chapterDir, [copiedStreamingRevision]);
+
+            const result = await expandChapter({ ...baseOpts(chapterDir, 1), client, model: operationModel });
+            expect(result).toEqual({ title: 'Final Chapter', content: 'final body' });
+            // Use a fresh result object, as legacy callers may do; operation
+            // ownership still comes from the chapter's active expansion state.
+            writeChapterFiles({
+                chapterDir,
+                chapterIndex: 0,
+                storyId: 'test',
+                storyline: 'storyline',
+                chapterCount: 1,
+                chapterNumber: '1',
+                plotpoints: ['plot'],
+                contextAppending: ['context'],
+                request: 'request',
+                result: { title: 'Final Chapter', content: 'final body' },
+                generationTimeMs: 10,
+                model: operationModel
+            });
+
+            expect(readChapterJson(chapterDir).revisions).toEqual([
+                copiedStreamingRevision,
+                { content: 'final body', wordCount: 2, generationTimeMs: 10, model: operationModel }
+            ]);
+        }
+    );
+
+    it.each([
+        { modelA: 'local/A', modelB: 'local/B', partialAContent: 'A partial', partialBContent: 'B partial' },
+        { modelA: 'local/same', modelB: 'local/same', partialAContent: 'A partial', partialBContent: 'B partial' },
+        { modelA: 'local/same', modelB: 'local/same', partialAContent: 'same partial', partialBContent: 'same partial' }
+    ])(
+        'remaps concurrent ownership after rollback ($modelA / $modelB)',
+        async ({ modelA, modelB, partialAContent, partialBContent }) => {
+            const chapterDir = newChapterDir();
+            seedChapterJson(chapterDir, []);
+            let resolveB!: (value: any) => void;
+            const bResponse = new Promise<any>((resolve) => {
+                resolveB = resolve;
+            });
+            const { client: clientA, format: formatA } = createClient(async (config: any) => {
+                await config.onUpdate?.(JSON.stringify({ title: 'A', content: partialAContent }));
+                throw new Error('A failed');
+            });
+            const { client: clientB } = createClient(async (config: any) => {
+                await config.onUpdate?.(JSON.stringify({ title: 'B', content: partialBContent }));
+                return bResponse;
+            });
+
+            const operationA = expandChapter({ ...baseOpts(chapterDir, 1), client: clientA, model: modelA });
+            const operationAFailure = operationA.catch((error) => error);
+            const operationB = expandChapter({ ...baseOpts(chapterDir, 1), client: clientB, model: modelB });
+            await vi.waitFor(
+                () => {
+                    expect(readChapterJson(chapterDir).revisions).toHaveLength(2);
+                },
+                { timeout: 2000, interval: 1 }
+            );
+
+            const failure = await operationAFailure;
+            expect(failure).toBeInstanceOf(Error);
+            expect(formatA).toHaveBeenCalledTimes(11);
+            const partialB = { content: partialBContent, wordCount: 2, generationTimeMs: 0, model: modelB };
+            expect(readChapterJson(chapterDir).revisions).toEqual([partialB]);
+
+            resolveB({ response: { title: 'B Final', content: 'B final' } });
+            const resultB = await operationB;
+            expect([...resultB.operation!.streamingRevisionIndexes]).toEqual([0]);
+            writeChapterFiles({
+                chapterDir,
+                chapterIndex: 0,
+                storyId: 'test',
+                storyline: 'storyline',
+                chapterCount: 1,
+                chapterNumber: '1',
+                plotpoints: ['plot'],
+                contextAppending: ['context'],
+                request: 'request',
+                result: resultB,
+                generationTimeMs: 10,
+                model: modelB,
+                operation: resultB.operation
+            });
+            expect(readChapterJson(chapterDir).revisions).toEqual([
+                { content: 'B final', wordCount: 2, generationTimeMs: 10, model: modelB }
+            ]);
+        }
+    );
+
+    it('reconciles a stale owned index by fingerprint without duplicating partial and final revisions', () => {
+        const chapterDir = newChapterDir();
+        const copiedRevision = { content: 'A partial', wordCount: 2, generationTimeMs: 0, model: 'local/A' };
+        const ownedRevision = { content: 'B partial', wordCount: 2, generationTimeMs: 0, model: 'local/B' };
+        seedChapterJson(chapterDir, [copiedRevision, ownedRevision]);
+        const chapterPath = path.join(chapterDir, 'chapter-001.json');
+        const shiftedPayload = JSON.parse(fs.readFileSync(chapterPath, 'utf-8'));
+        // Simulate an external earlier-entry deletion without calling the
+        // normal remap helper; fingerprint reconciliation must recover B.
+        shiftedPayload.revisions.shift();
+        fs.writeFileSync(chapterPath, JSON.stringify(shiftedPayload), 'utf-8');
+        const operation = {
+            streamingRevisionIndexes: new Set([1]),
+            placeholderSnapshots: new Map([[1, ownedRevision]])
+        };
+
+        writeChapterFiles({
+            chapterDir,
+            chapterIndex: 0,
+            storyId: 'test',
+            storyline: 'storyline',
+            chapterCount: 1,
+            chapterNumber: '1',
+            plotpoints: ['plot'],
+            contextAppending: ['context'],
+            request: 'request',
+            result: { title: 'B Final', content: 'B final' },
+            generationTimeMs: 10,
+            model: 'local/B',
+            operation
+        });
+
+        expect(readChapterJson(chapterDir).revisions).toEqual([
+            { content: 'B final', wordCount: 2, generationTimeMs: 10, model: 'local/B' }
+        ]);
+    });
+
+    it('fails closed when a legacy fallback write has multiple active operations', async () => {
+        const chapterDir = newChapterDir();
+        seedChapterJson(chapterDir, []);
+        let resolveA!: (value: any) => void;
+        let resolveB!: (value: any) => void;
+        const responseA = new Promise<any>((resolve) => {
+            resolveA = resolve;
+        });
+        const responseB = new Promise<any>((resolve) => {
+            resolveB = resolve;
+        });
+        const { client: clientA } = createClient(async (config: any) => {
+            await config.onUpdate?.(JSON.stringify({ title: 'A', content: 'A partial' }));
+            return responseA;
+        });
+        const { client: clientB } = createClient(async (config: any) => {
+            await config.onUpdate?.(JSON.stringify({ title: 'B', content: 'B partial' }));
+            return responseB;
+        });
+        const operationA = { streamingRevisionIndexes: new Set<number>(), completed: false, ownershipConflict: false };
+        const operationB = { streamingRevisionIndexes: new Set<number>(), completed: false, ownershipConflict: false };
+        const pendingA = expandChapter({
+            ...baseOpts(chapterDir, 1),
+            client: clientA,
+            model: 'local/A',
+            operation: operationA
+        });
+        const pendingB = expandChapter({
+            ...baseOpts(chapterDir, 1),
+            client: clientB,
+            model: 'local/B',
+            operation: operationB
+        });
+        const partialA = { content: 'A partial', wordCount: 2, generationTimeMs: 0, model: 'local/A' };
+        const partialB = { content: 'B partial', wordCount: 2, generationTimeMs: 0, model: 'local/B' };
+        await vi.waitFor(() => expect(readChapterJson(chapterDir).revisions).toEqual([partialA, partialB]), {
+            timeout: 2000,
+            interval: 1
+        });
+
+        writeChapterFiles({
+            chapterDir,
+            chapterIndex: 0,
+            storyId: 'test',
+            storyline: 'storyline',
+            chapterCount: 1,
+            chapterNumber: '1',
+            plotpoints: ['plot'],
+            contextAppending: ['context'],
+            request: 'request',
+            result: { title: 'A Final', content: 'A final' },
+            generationTimeMs: 10,
+            model: 'local/A'
+        });
+
+        expect(readChapterJson(chapterDir).revisions).toEqual([partialA, partialB]);
+        expect(operationA.ownershipConflict).toBe(true);
+        expect(operationB.ownershipConflict).toBe(true);
+        resolveA({ response: { title: 'A Final', content: 'A final' } });
+        resolveB({ response: { title: 'B Final', content: 'B final' } });
+        const [resultA, resultB] = await Promise.all([pendingA, pendingB]);
+        expect(resultA).toEqual({ title: 'A Final', content: 'A final' });
+        expect(resultB).toEqual({ title: 'B Final', content: 'B final' });
+        expect([...operationA.streamingRevisionIndexes]).toEqual([0]);
+        expect([...operationB.streamingRevisionIndexes]).toEqual([1]);
+        expect(readChapterJson(chapterDir).revisions).toEqual([partialA, partialB]);
+    });
+
+    it('unregisters and rolls back an operation when an abort assertion throws', async () => {
+        const chapterDir = newChapterDir();
+        seedChapterJson(chapterDir, []);
+        const operation = await runAbortedExpansion(chapterDir);
+        const chapterPath = path.join(chapterDir, 'chapter-001.json');
+
+        expect(operation.completed).toBe(true);
+        expect(readChapterJson(chapterDir).revisions).toEqual([]);
+        const indexesBeforeRemap = [...operation.streamingRevisionIndexes];
+        remapExpansionOperations(chapterPath, 0);
+        expect([...operation.streamingRevisionIndexes]).toEqual(indexesBeforeRemap);
+        expect(indexesBeforeRemap).toEqual([0]);
+    });
+
+    it('does not consume an aborted operation partial in a later fallback write', async () => {
+        const chapterDir = newChapterDir();
+        seedChapterJson(chapterDir, []);
+        const operation = await runAbortedExpansion(chapterDir);
+        const beforeFallback = readChapterJson(chapterDir).revisions;
+        expect(beforeFallback).toEqual([]);
+
+        writeChapterFiles({
+            chapterDir,
+            chapterIndex: 0,
+            storyId: 'test',
+            storyline: 'storyline',
+            chapterCount: 1,
+            chapterNumber: '1',
+            plotpoints: ['plot'],
+            contextAppending: ['context'],
+            request: 'request',
+            result: { title: 'After abort', content: 'after abort final' },
+            generationTimeMs: 10,
+            model: 'local/probe'
+        });
+
+        expect(readChapterJson(chapterDir).revisions).toEqual([
+            { content: 'after abort final', wordCount: 3, generationTimeMs: 10, model: 'local/probe' }
+        ]);
+        expect(operation.completed).toBe(true);
+        expect([...operation.streamingRevisionIndexes]).toEqual([0]);
+    });
+
+    it('fails closed for duplicate identical same-model placeholder fingerprints', () => {
+        const chapterDir = newChapterDir();
+        const previous = { content: 'previous', wordCount: 1, generationTimeMs: 5, model: 'local/previous' };
+        const identicalPartial = {
+            content: 'same partial',
+            wordCount: 2,
+            generationTimeMs: 0,
+            model: 'local/same'
+        };
+        seedChapterJson(chapterDir, [previous, identicalPartial, identicalPartial]);
+        const chapterPath = path.join(chapterDir, 'chapter-001.json');
+        const shiftedPayload = JSON.parse(fs.readFileSync(chapterPath, 'utf-8'));
+        shiftedPayload.revisions.shift();
+        fs.writeFileSync(chapterPath, JSON.stringify(shiftedPayload), 'utf-8');
+        const operation = {
+            streamingRevisionIndexes: new Set([1]),
+            placeholderSnapshots: new Map([[1, identicalPartial]]),
+            completed: false,
+            ownershipConflict: false
+        };
+
+        writeChapterFiles({
+            chapterDir,
+            chapterIndex: 0,
+            storyId: 'test',
+            storyline: 'storyline',
+            chapterCount: 1,
+            chapterNumber: '1',
+            plotpoints: ['plot'],
+            contextAppending: ['context'],
+            request: 'request',
+            result: { title: 'A Final', content: 'A final' },
+            generationTimeMs: 10,
+            model: 'local/same',
+            operation
+        });
+
+        expect(readChapterJson(chapterDir).revisions).toEqual([identicalPartial, identicalPartial]);
+        expect([...operation.streamingRevisionIndexes]).toEqual([]);
+        expect(operation.ownershipConflict).toBe(true);
+        expect(operation.completed).toBe(true);
+    });
+
+    it('migrates legacy history and result through progressive writes and finalization', async () => {
+        const legacyHistory = {
+            content: 'legacy body',
+            wordCount: 2,
+            generationTimeMs: 5,
+            model: 'local/legacy'
+        };
+        const legacyResult = {
+            content: 'legacy result',
+            wordCount: 7,
+            generationTimeMs: 9,
+            model: 'local/result'
+        };
+        const chapterDir = newChapterDir();
+        fs.writeFileSync(
+            path.join(chapterDir, 'chapter-001.json'),
+            JSON.stringify({
+                storyId: 'test',
+                chapterNumber: '1',
+                chapterIndex: 0,
+                title: 'Legacy',
+                history: [legacyHistory],
+                result: { content: 'legacy result', model: 'local/result' },
+                expansion: { wordCount: 7 },
+                generationTimeMs: 9
+            }),
+            'utf-8'
+        );
+        const { client } = createClient(async (config: any) => {
+            const content = 'progressive body';
+            await config.onUpdate?.(JSON.stringify({ title: 'New Chapter', content }));
+            return { response: { title: 'New Chapter', content: 'final body' } };
+        });
+
+        const result = await expandChapter({ ...baseOpts(chapterDir, 1), client, model: 'local/new' });
+        expect(readChapterJson(chapterDir).revisions).toEqual([
+            legacyHistory,
+            legacyResult,
+            { content: 'progressive body', wordCount: 2, generationTimeMs: 0, model: 'local/new' }
+        ]);
+
+        writeChapterFiles({
+            chapterDir,
+            chapterIndex: 0,
+            storyId: 'test',
+            storyline: 'storyline',
+            chapterCount: 1,
+            chapterNumber: '1',
+            plotpoints: ['plot'],
+            contextAppending: ['context'],
+            request: 'request',
+            result,
+            generationTimeMs: 50,
+            model: 'local/new'
+        });
+        expect(readChapterJson(chapterDir).revisions).toEqual([
+            legacyHistory,
+            legacyResult,
+            { content: 'final body', wordCount: 2, generationTimeMs: 50, model: 'local/new' }
+        ]);
+    });
+
+    it('preserves and migrates legacy fields in a fork skeleton', () => {
+        const chapterDir = newChapterDir();
+        const legacyHistory = {
+            content: 'legacy body',
+            wordCount: 2,
+            generationTimeMs: 5,
+            model: 'local/legacy'
+        };
+        fs.writeFileSync(
+            path.join(chapterDir, 'chapter-001.json'),
+            JSON.stringify({
+                storyId: 'test',
+                chapterNumber: '1',
+                chapterIndex: 0,
+                title: 'Legacy',
+                revisions: [],
+                history: [legacyHistory],
+                result: { content: 'legacy result' },
+                expansion: { wordCount: 4, model: 'local/expansion' },
+                generationTimeMs: 8
+            }),
+            'utf-8'
+        );
+
+        writeChapterPayload({
+            chapterDir,
+            chapterIndex: 0,
+            storyId: 'test',
+            storyline: 'storyline',
+            chapterCount: 1,
+            chapterNumber: '1',
+            plotpoints: ['plot'],
+            contextAppending: ['context'],
+            request: 'request',
+            preserveRevisions: true
+        });
+
+        const skeleton = readChapterJson(chapterDir);
+        expect(skeleton.revisions).toEqual([
+            legacyHistory,
+            { content: 'legacy result', wordCount: 4, generationTimeMs: 8, model: 'local/expansion' }
+        ]);
+        expect(skeleton).not.toHaveProperty('history');
+        expect(skeleton).not.toHaveProperty('result');
+        expect(skeleton).not.toHaveProperty('expansion');
+    });
+
+    it('preserves model ids when migrating legacy history revisions', () => {
+        const chapterDir = newChapterDir();
+        fs.writeFileSync(
+            path.join(chapterDir, 'chapter-001.json'),
+            JSON.stringify({
+                storyId: 'test',
+                chapterNumber: '1',
+                chapterIndex: 0,
+                title: 'Legacy',
+                history: [
+                    { content: 'legacy partial', wordCount: 2, generationTimeMs: 0, model: 'local/legacy' }
+                ],
+                result: { content: 'legacy result', model: 'local/result' },
+                expansion: { wordCount: 7 },
+                generationTimeMs: 9
+            }),
+            'utf-8'
+        );
+
+        writeChapterFiles({
+            chapterDir,
+            chapterIndex: 0,
+            storyId: 'test',
+            storyline: 'storyline',
+            chapterCount: 1,
+            chapterNumber: '1',
+            plotpoints: ['plot'],
+            contextAppending: ['context'],
+            request: 'request',
+            result: { title: 'New Chapter', content: 'new body' },
+            generationTimeMs: 50,
+            model: 'local/new'
+        });
+
+        expect(readChapterJson(chapterDir).revisions).toEqual([
+            { content: 'legacy partial', wordCount: 2, generationTimeMs: 0, model: 'local/legacy' },
+            { content: 'legacy result', wordCount: 7, generationTimeMs: 9, model: 'local/result' },
+            { content: 'new body', wordCount: 2, generationTimeMs: 50, model: 'local/new' }
+        ]);
+    });
+
+    it('does not increment completion again after a timestamp-less legacy finalized result', () => {
+        const chapterDir = newChapterDir();
+        const databaseDir = path.dirname(chapterDir);
+        const plotpointPath = path.join(databaseDir, 'plotpoint.json');
+        fs.writeFileSync(plotpointPath, JSON.stringify({ chapterCompleted: 1 }), 'utf-8');
+        seedChapterJson(chapterDir, []);
+        const chapterPath = path.join(chapterDir, 'chapter-001.json');
+        const legacyPayload = JSON.parse(fs.readFileSync(chapterPath, 'utf-8'));
+        legacyPayload.result = { content: 'legacy finalized body', model: 'local/legacy' };
+        fs.writeFileSync(chapterPath, JSON.stringify(legacyPayload), 'utf-8');
+
+        writeChapterFiles({
+            chapterDir,
+            chapterIndex: 0,
+            storyId: 'test',
+            storyline: 'storyline',
+            chapterCount: 1,
+            chapterNumber: '1',
+            plotpoints: ['plot'],
+            contextAppending: ['context'],
+            request: 'request',
+            result: { title: 'New', content: 'new body' },
+            generationTimeMs: 10,
+            model: 'local/new'
+        });
+
+        expect(JSON.parse(fs.readFileSync(plotpointPath, 'utf-8')).chapterCompleted).toBe(1);
+        expect(readChapterJson(chapterDir).revisions).toEqual([
+            { content: 'legacy finalized body', wordCount: 0, model: 'local/legacy' },
+            { content: 'new body', wordCount: 2, generationTimeMs: 10, model: 'local/new' }
+        ]);
+    });
+
+    it('restores markdown from timestamp-less legacy result and history on rollback', async () => {
+        const legacyHistory = {
+            content: 'legacy history body',
+            wordCount: 2,
+            model: 'local/legacy-history'
+        };
+        const chapterDir = newChapterDir();
+        fs.writeFileSync(
+            path.join(chapterDir, 'chapter-001.json'),
+            JSON.stringify({
+                storyId: 'test',
+                chapterNumber: '1',
+                chapterIndex: 0,
+                title: 'Legacy title',
+                history: [legacyHistory],
+                result: { content: 'legacy finalized body', model: 'local/legacy' }
+            }),
+            'utf-8'
+        );
+        const markdownPath = path.join(chapterDir, 'chapter-001.md');
+        fs.writeFileSync(markdownPath, '## Failed attempt\n\nfailed partial', 'utf-8');
+        const { client } = createClient(() => Promise.reject(new Error('failed')));
+
+        await expect(
+            expandChapter({ ...baseOpts(chapterDir, 1), client, model: 'local/new' })
+        ).rejects.toThrow('Chapter 1 expansion failed');
+
+        expect(readChapterJson(chapterDir).revisions).toEqual([
+            legacyHistory,
+            { content: 'legacy finalized body', wordCount: 0, model: 'local/legacy' }
+        ]);
+        expect(fs.readFileSync(markdownPath, 'utf-8')).toBe('## Legacy title\n\nlegacy finalized body');
+    });
+});
+
+describe('resolveStoryClientModel', () => {
+    it('uses the created client model and retains request/default fallbacks for mocks', () => {
+        const client = { model: vi.fn(() => 'local/resolved') } as any;
+        expect(resolveStoryClientModel(client, 'local/request')).toBe('local/resolved');
+        expect(resolveStoryClientModel({} as any, 'local/request')).toBe('local/request');
+        expect(DEFAULT_CLIENT_MODEL_ID).toBe('local/mock-default');
+        expect(resolveStoryClientModel({} as any)).toBe(DEFAULT_CLIENT_MODEL_ID);
     });
 });

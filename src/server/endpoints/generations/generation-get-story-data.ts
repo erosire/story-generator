@@ -47,7 +47,7 @@ export const generationGetStoryData = asHandlerMethod(async (_, parameters, vari
         status?: string;
         lastUpdatedAt: string;
     } | null = null;
-    let plotpointChapters: { number: string; title: string; plotpoints: string[] }[] = [];
+    let plotpointChapters: { number: string; title: string; plotpoints: string[]; model?: string }[] = [];
     // Computed once, outside the try/catch — mtime stays meaningful even for a
     // corrupted plotpoint.json (catch treats it as no plotpoints but meta still
     // carries lastUpdatedAt when any metadata field is present).
@@ -110,7 +110,7 @@ export const generationGetStoryData = asHandlerMethod(async (_, parameters, vari
         const hasPayload = typeof payload === 'object' && payload !== null;
         // A chapter is "expanded" when its revisions[] has at least one entry
         // with non-empty content (i.e. the LLM has completed generation at least once).
-        const revisions: Array<{ content: string; wordCount: number; generationTimeMs: number }> = [];
+        const revisions: Array<{ content: string; wordCount: number; generationTimeMs: number; model?: string }> = [];
         if (hasPayload) {
             const payloadObj = payload as any;
             // Read from revisions[] — the sole source of truth for content
@@ -120,7 +120,10 @@ export const generationGetStoryData = asHandlerMethod(async (_, parameters, vari
                         revisions.push({
                             content: rev.content,
                             wordCount: typeof rev.wordCount === 'number' ? rev.wordCount : 0,
-                            generationTimeMs: typeof rev.generationTimeMs === 'number' ? rev.generationTimeMs : 0
+                            generationTimeMs: typeof rev.generationTimeMs === 'number' ? rev.generationTimeMs : 0,
+                            // Legacy revisions have no provenance; omit the
+                            // property instead of inventing a default model.
+                            ...(typeof rev.model === 'string' ? { model: rev.model } : {})
                         });
                     }
                 }
@@ -136,6 +139,7 @@ export const generationGetStoryData = asHandlerMethod(async (_, parameters, vari
             chapterIndex: index,
             title: ch.title,
             plotpoints: Array.isArray(ch.plotpoints) ? ch.plotpoints : [],
+            ...(typeof ch.model === 'string' ? { model: ch.model } : {}),
             expanded,
             canReExpand,
             ...(expanded ? { revisions } : {})

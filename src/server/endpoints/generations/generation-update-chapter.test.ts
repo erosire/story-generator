@@ -38,7 +38,7 @@ vi.mock('./generation-config', () => {
 
     // Test-only selectable client set: only 'Qwen3_8' exists, so any other
     // id in a PATCH body must be rejected with the production error shape.
-    const clients: Record<string, any> = { Qwen3_8: mockClient };
+    const clients: Record<string, any> = { Qwen3_8: mockClient, 'local/expander': mockClient };
 
     return {
         useApiMethod: 'format',
@@ -56,6 +56,7 @@ vi.mock('./generation-config', () => {
         PREVIOUS_EXPANDED_CHAPTERS: 4,
         REFUSAL_PATTERNS: ['I cannot fulfill', 'I will not'],
         DATABASE_BASE_DIR: 'storyboard',
+        DEFAULT_CLIENT_MODEL_ID: 'local/basalt',
         CLIENT: mockClient,
         CLIENTS: clients,
         // Production populateClients() is fetch-driven; the mocked module has
@@ -91,13 +92,14 @@ vi.mock('@runtime/data/prompts', () => ({
 // Import handler AFTER mocks are set up
 import { CLIENT, EXPAND_TIMEOUT_MS } from './generation-config';
 import { generationUpdateChapter } from './generation-update-chapter';
+import { generationGetStoryData } from './generation-get-story-data';
 import { DATABASE_BASE_DIR } from './generation-config';
 // buildExpandRequest / buildAppendingFromChapters are the real (non-mocked,
 // prompt-only) helpers from story-utils — used to build exact expected
 // context.request / plotpoint-summary values so the assertions stay in
 // lockstep with production (same pattern as generation-create-new-story.test.ts).
 import { buildAppendingFromChapters, buildExpandRequest } from './story-utils';
-import { acquireStoryJob, isStoryAborted, releaseStoryJob, trackStoryJob } from './generation-job-registry';
+import { acquireStoryJob, isStoryAborted, isStoryJobActive, releaseStoryJob, trackStoryJob } from './generation-job-registry';
 
 // Use an isolated temp directory as the project root so tests never pollute the
 // source tree. The service normally passes temporary/database via variables.root.
@@ -547,6 +549,7 @@ describe('generationUpdateChapter', () => {
         const latestRevision = updatedPayload.revisions[updatedPayload.revisions.length - 1];
         expect(latestRevision.content).toContain('re-expanded content');
         expect(latestRevision.generationTimeMs).toBeGreaterThan(0);
+        expect(latestRevision.model).toBe('local/basalt');
     });
 
     it('should work with expandChapterIndex 0 for a story with multiple chapters', async () => {
@@ -1088,7 +1091,9 @@ describe('generationUpdateChapter', () => {
                     storyId,
                     storyline: 'A sci-fi adventure.',
                     chapterCount: 1,
-                    chapters: [{ number: '1', title: 'The Beginning', plotpoints: ['Opening scene'] }],
+                    chapters: [
+                        { number: '1', title: 'The Beginning', plotpoints: ['Opening scene'], model: 'local/plotline' }
+                    ],
                     createdAt: '2026-07-01T10:00:00.000Z'
                 }),
                 'utf-8'
@@ -1168,6 +1173,11 @@ describe('generationUpdateChapter', () => {
                 fs.readFileSync(path.join(getStoryboardDir(storyId), 'plotpoint.json'), 'utf-8')
             );
             expect(updated).not.toHaveProperty('clientId');
+            expect(updated.chapters[0].model).toBe('local/plotline');
+            const expandedPayload = JSON.parse(
+                fs.readFileSync(path.join(getStoryboardDir(storyId), 'chapter', 'chapter-001.json'), 'utf-8')
+            );
+            expect(expandedPayload.revisions[expandedPayload.revisions.length - 1].model).toBe('Qwen3_8');
         });
 
         it('should accept a valid clientId for a chapter rewrite', async () => {
@@ -1186,7 +1196,176 @@ describe('generationUpdateChapter', () => {
             expect(result.response.storyId).toBe(storyId);
             expect(result.response.rewriteChapter).toBe(0);
             expect(result.response.message).toContain('rewrite started');
+
+            await vi.waitFor(
+                () => {
+                    const payload = JSON.parse(
+                        fs.readFileSync(path.join(getStoryboardDir(storyId), 'chapter', 'chapter-001.json'), 'utf-8')
+                    );
+                    expect(payload.revisions).toHaveLength(1);
+                    expect(payload.revisions[0].model).toBe('Qwen3_8');
+                },
+                { timeout: 5000, interval: 10 }
+            );
+            const updated = JSON.parse(
+                fs.readFileSync(path.join(getStoryboardDir(storyId), 'plotpoint.json'), 'utf-8')
+            );
+            expect(updated.chapters[0].model).toBe('local/plotline');
         });
+
+        it('records distinct models on successive expand and rewrite revisions', async () => {
+            const storyId = `test-client-revision-models-${Date.now()}`;
+            seedStory(storyId, true);
+            const chapterDir = path.join(getStoryboardDir(storyId), 'chapter');
+            const chapterPath = path.join(chapterDir, 'chapter-001.json');
+            const originalPayload = JSON.parse(fs.readFileSync(chapterPath, 'utf-8'));
+            originalPayload.revisions = [
+                { content: 'Original revision', wordCount: 2, generationTimeMs: 10, model: 'local/original' }
+            ];
+            fs.writeFileSync(chapterPath, JSON.stringify(originalPayload, null, 2), 'utf-8');
+
+            const expandResult = await generationUpdateChapter(
+                mockContext,
+                createMockParameters(storyId, { expandChapterIndex: 0, clientId: 'local/expander' }),
+                { root: projectRoot }
+            );
+            expect(expandResult.status).toBe(200);
+            await vi.waitFor(
+                () => {
+                    const payload = JSON.parse(fs.readFileSync(chapterPath, 'utf-8'));
+                    expect(payload.revisions).toHaveLength(2);
+                },
+                { timeout: 5000, interval: 10 }
+            );
+
+            const rewriteResult = await generationUpdateChapter(
+                mockContext,
+                createMockParameters(storyId, {
+                    rewriteChapter: 0,
+                    rewriteContext: 'Use a different model',
+                    clientId: 'Qwen3_8'
+                }),
+                { root: projectRoot }
+            );
+            expect(rewriteResult.status).toBe(200);
+            await vi.waitFor(
+                () => {
+                    const payload = JSON.parse(fs.readFileSync(chapterPath, 'utf-8'));
+                    expect(payload.revisions).toHaveLength(3);
+                },
+                { timeout: 5000, interval: 10 }
+            );
+
+            const finalPayload = JSON.parse(fs.readFileSync(chapterPath, 'utf-8'));
+            expect(finalPayload.revisions.map((revision: any) => revision.model)).toEqual([
+                'local/original',
+                'local/expander',
+                'Qwen3_8'
+            ]);
+            expect(finalPayload.revisions[0]).toEqual({
+                content: 'Original revision',
+                wordCount: 2,
+                generationTimeMs: 10,
+                model: 'local/original'
+            });
+            const plotpoint = JSON.parse(
+                fs.readFileSync(path.join(getStoryboardDir(storyId), 'plotpoint.json'), 'utf-8')
+            );
+            expect(plotpoint.chapters).toEqual([
+                { number: '1', title: 'The Beginning', plotpoints: ['Opening scene'], model: 'local/plotline' }
+            ]);
+
+            const getResult = await generationGetStoryData(
+                mockContext,
+                createMockParameters(storyId),
+                { root: projectRoot }
+            );
+            expect(getResult.response.chapters[0].model).toBe('local/plotline');
+            expect(getResult.response.chapters[0].revisions.map((revision: any) => revision.model)).toEqual([
+                'local/original',
+                'local/expander',
+                'Qwen3_8'
+            ]);
+        }, 30000);
+
+        it('remaps an in-flight expansion when revision deletion removes an earlier entry', async () => {
+            const storyId = `test-delete-remaps-expansion-${Date.now()}`;
+            seedStory(storyId, true);
+            const chapterDir = path.join(getStoryboardDir(storyId), 'chapter');
+            const chapterPath = path.join(chapterDir, 'chapter-001.json');
+            const previousRevision = {
+                content: 'previous finalized',
+                wordCount: 2,
+                generationTimeMs: 5,
+                model: 'local/previous'
+            };
+            const payload = JSON.parse(fs.readFileSync(chapterPath, 'utf-8'));
+            payload.revisions = [previousRevision];
+            fs.writeFileSync(chapterPath, JSON.stringify(payload), 'utf-8');
+
+            const finalContent = 'B final ' + 'word '.repeat(3500);
+            const finalWordCount = finalContent.split(' ').length;
+            let resolveExpansion!: (value: any) => void;
+            const expansionResponse = new Promise<any>((resolve) => {
+                resolveExpansion = resolve;
+            });
+            const format = vi.fn(async (config: any) => {
+                await config.onUpdate?.(JSON.stringify({ title: 'B', content: 'B partial' }));
+                return expansionResponse;
+            });
+            const client: any = {
+                model: vi.fn(() => 'local/expander'),
+                system: vi.fn(),
+                user: vi.fn(),
+                assistant: vi.fn(),
+                clone: vi.fn().mockReturnThis(),
+                messages: [],
+                format,
+                structure: vi.fn()
+            };
+            vi.mocked(CLIENT.clone).mockReturnValue(client);
+
+            const expandResult = await generationUpdateChapter(
+                mockContext,
+                createMockParameters(storyId, { expandChapterIndex: 0, clientId: 'local/expander' }),
+                { root: projectRoot }
+            );
+            expect(expandResult.status).toBe(200);
+            await vi.waitFor(
+                () => {
+                    expect(JSON.parse(fs.readFileSync(chapterPath, 'utf-8')).revisions).toHaveLength(2);
+                },
+                { timeout: 5000, interval: 10 }
+            );
+
+            const deleteResult = await generationUpdateChapter(
+                mockContext,
+                createMockParameters(storyId, { deleteChapterIndex: 0, deleteChapterRevisionIndex: 0 }),
+                { root: projectRoot }
+            );
+            expect(deleteResult.status).toBe(200);
+            const partialB = { content: 'B partial', wordCount: 2, generationTimeMs: 0, model: 'local/expander' };
+            expect(JSON.parse(fs.readFileSync(chapterPath, 'utf-8')).revisions).toEqual([partialB]);
+
+            resolveExpansion({ response: { title: 'B Final', content: finalContent } });
+            await vi.waitFor(
+                () => {
+                    expect(JSON.parse(fs.readFileSync(chapterPath, 'utf-8')).revisions).toEqual([
+                        {
+                            content: finalContent,
+                            wordCount: finalWordCount,
+                            generationTimeMs: expect.any(Number),
+                            model: 'local/expander'
+                        }
+                    ]);
+                },
+                { timeout: 5000, interval: 10 }
+            );
+            await vi.waitFor(() => expect(isStoryJobActive(storyId)).toBe(false), {
+                timeout: 5000,
+                interval: 10
+            });
+        }, 30000);
     });
 
     // ── deleteChapterIndex + deleteChapterRevisionIndex ───────────────────
@@ -1204,7 +1383,7 @@ describe('generationUpdateChapter', () => {
         const seedExpandedChapter = (
             storyId: string,
             chapterCompleted: number,
-            revisions: Array<{ content: string; wordCount: number; generationTimeMs: number }>
+            revisions: Array<{ content: string; wordCount: number; generationTimeMs?: number; model?: string }>
         ) => {
             createdStoryIds.push(storyId);
             const storyboardDir = getStoryboardDir(storyId);
@@ -1502,6 +1681,28 @@ describe('generationUpdateChapter', () => {
             );
             expect(plotpoint.chapterCompleted).toBe(0);
         });
+
+        it('decrements completion when deleting a timestamp-less legacy finalized revision', async () => {
+            const storyId = `test-delete-legacy-finalized-${Date.now()}`;
+            seedExpandedChapter(storyId, 1, [
+                { content: 'legacy finalized body', wordCount: 0, model: 'local/legacy' }
+            ]);
+
+            const result = await generationUpdateChapter(
+                mockContext,
+                createMockParameters(storyId, { deleteChapterIndex: 0 }),
+                { root: projectRoot }
+            );
+
+            expect(result.status).toBe(200);
+            const chapterDir = path.join(getStoryboardDir(storyId), 'chapter');
+            expect(JSON.parse(fs.readFileSync(path.join(chapterDir, 'chapter-001.json'), 'utf-8')).revisions).toEqual([]);
+            expect(fs.existsSync(path.join(chapterDir, 'chapter-001.md'))).toBe(false);
+            expect(
+                JSON.parse(fs.readFileSync(path.join(getStoryboardDir(storyId), 'plotpoint.json'), 'utf-8'))
+                    .chapterCompleted
+            ).toBe(0);
+        });
     });
 
     // ── removeChapterIndex ────────────────────────────────────────────────
@@ -1731,6 +1932,28 @@ describe('generationUpdateChapter', () => {
                 '> 3: The End\n\n- Resolution'
             ]);
             expect(fs.existsSync(path.join(chapterDir, 'chapter-001.md'))).toBe(false);
+        });
+
+        it('decrements completion when removing a timestamp-less legacy finalized chapter', async () => {
+            const storyId = `test-remove-legacy-finalized-${Date.now()}`;
+            seedThreeChapterStory(storyId);
+            const chapterDir = path.join(getStoryboardDir(storyId), 'chapter');
+            const chapterPath = path.join(chapterDir, 'chapter-002.json');
+            const payload = JSON.parse(fs.readFileSync(chapterPath, 'utf-8'));
+            payload.revisions = [{ content: 'legacy finalized body', wordCount: 0, model: 'local/legacy' }];
+            fs.writeFileSync(chapterPath, JSON.stringify(payload), 'utf-8');
+
+            const result = await generationUpdateChapter(
+                mockContext,
+                createMockParameters(storyId, { removeChapterIndex: 1 }),
+                { root: projectRoot }
+            );
+
+            expect(result.status).toBe(200);
+            expect(
+                JSON.parse(fs.readFileSync(path.join(getStoryboardDir(storyId), 'plotpoint.json'), 'utf-8'))
+                    .chapterCompleted
+            ).toBe(0);
         });
 
         it('should remove the last chapter without renaming anything', async () => {

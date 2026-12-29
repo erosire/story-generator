@@ -2021,6 +2021,222 @@ describe('StoryGeneratorApp', () => {
         expect(statsEl.compareDocumentPosition(listEl) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     });
 
+    // ── Generation model provenance ─────────────────────────────────────
+    it('shows the plotpoint model and switches the active expansion model with each revision', async () => {
+        const chapters = [
+            {
+                chapterNumber: '1',
+                chapterIndex: 0,
+                title: 'Ch1',
+                plotpoints: ['plot one', 'plot two'],
+                expanded: true,
+                canReExpand: true,
+                model: 'local/basalt',
+                revisions: [
+                    { content: '## Ch1\n\nfirst revision', wordCount: 5, generationTimeMs: 1000, model: 'sail/glm5' },
+                    { content: '## Ch1\n\nsecond revision', wordCount: 7, generationTimeMs: 2000, model: 'vultr/glm-5.3' }
+                ]
+            }
+        ];
+        const meta = { storyline: 'Model story', chapterCount: 1, createdAt: '2026-08-01T12:00:00Z' };
+        const story = {
+            id: 1,
+            storyId: 'model-story-1',
+            storyline: 'Model story',
+            title: 'Model story',
+            chapterRequested: 1,
+            chapterCompleted: 1,
+            createdDate: '2026-08-01T12:00:00.000Z',
+            status: 'completed' as const,
+            data: { chapters, meta },
+            isProcessing: false,
+            error: '',
+            isRemote: true
+        };
+        const fetchMock = globalThis.fetch as any;
+        fetchMock.mockImplementation((url: string, init?: any) => {
+            if (!init || init.method === 'GET') {
+                if (url === BASE_URL || url === `${BASE_URL}/`) {
+                    return Promise.resolve(mockResponse(200, { stories: [] }));
+                }
+                return Promise.resolve(mockResponse(200, { chapters, meta }));
+            }
+            return Promise.resolve(mockResponse(200, {}));
+        });
+
+        render(
+            <StoryGeneratorApp
+                configOverrides={{ baseUrl: BASE_URL, pollIntervalMs: POLL_INTERVAL_MS }}
+                initialStore={{ records: [story], selected: story }}
+            />
+        );
+
+        await waitFor(() => {
+            expect(screen.getByTestId('chapter-0-revisions-select')).toBeDefined();
+        });
+
+        // Plotpoint generation and expansion are independent provenance values.
+        const plotpointModel = screen.getByTestId('chapter-0-plotpoints-model');
+        expect(plotpointModel.textContent).toBe('Plotpoint model: local/basalt');
+        expect(screen.getByTestId('chapter-0-plotpoints').contains(plotpointModel)).toBe(true);
+        fireEvent.click(screen.getByTestId('chapter-0-plotpoints-toggle'));
+        expect(screen.getByTestId('chapter-0-plotpoints-toggle').getAttribute('aria-expanded')).toBe('true');
+        expect(screen.getByTestId('chapter-0-plotpoints-body').querySelector('ul')?.textContent).toBe('plot oneplot two');
+
+        const select = screen.getByTestId('chapter-0-revisions-select') as HTMLSelectElement;
+        expect(select.value).toBe('1');
+        expect(Array.from(select.options).map((option) => option.textContent)).toEqual([
+            '5 words · 1.0s · Model: sail/glm5',
+            '7 words · 2.0s · Model: vultr/glm-5.3'
+        ]);
+        expect(screen.getByTestId('chapter-0-revisions-active-model').textContent).toBe(
+            'Expansion model: vultr/glm-5.3'
+        );
+
+        fireEvent.change(select, { target: { value: '0' } });
+        expect(select.value).toBe('0');
+        expect(screen.getByTestId('chapter-0-revisions-active-model').textContent).toBe(
+            'Expansion model: sail/glm5'
+        );
+    });
+
+    it('renders legacy chapters and revisions without model labels or undefined text', async () => {
+        const chapters = [
+            {
+                chapterNumber: '1',
+                chapterIndex: 0,
+                title: 'Legacy Ch1',
+                plotpoints: ['legacy plot'],
+                expanded: true,
+                canReExpand: true,
+                revisions: [{ content: '## Legacy Ch1\n\nlegacy body', wordCount: 5, generationTimeMs: 1000 }]
+            }
+        ];
+        const meta = { storyline: 'Legacy story', chapterCount: 1, createdAt: '2026-08-01T12:00:00Z' };
+        const story = {
+            id: 1,
+            storyId: 'legacy-model-story-1',
+            storyline: 'Legacy story',
+            title: 'Legacy story',
+            chapterRequested: 1,
+            chapterCompleted: 1,
+            createdDate: '2026-08-01T12:00:00.000Z',
+            status: 'completed' as const,
+            data: { chapters, meta },
+            isProcessing: false,
+            error: '',
+            isRemote: true
+        };
+        const fetchMock = globalThis.fetch as any;
+        fetchMock.mockImplementation((url: string, init?: any) => {
+            if (!init || init.method === 'GET') {
+                if (url === BASE_URL || url === `${BASE_URL}/`) {
+                    return Promise.resolve(mockResponse(200, { stories: [] }));
+                }
+                return Promise.resolve(mockResponse(200, { chapters, meta }));
+            }
+            return Promise.resolve(mockResponse(200, {}));
+        });
+
+        render(
+            <StoryGeneratorApp
+                configOverrides={{ baseUrl: BASE_URL, pollIntervalMs: POLL_INTERVAL_MS }}
+                initialStore={{ records: [story], selected: story }}
+            />
+        );
+
+        await waitFor(() => {
+            expect(screen.getByTestId('chapter-0-revisions-select')).toBeDefined();
+        });
+        expect(screen.queryByTestId('chapter-0-plotpoints-model')).toBeNull();
+        expect(screen.queryByTestId('chapter-0-revisions-active-model')).toBeNull();
+        const select = screen.getByTestId('chapter-0-revisions-select') as HTMLSelectElement;
+        expect(select.options[0].textContent).toBe('5 words · 1.0s');
+        expect(screen.getByTestId('chapter-0-content').textContent).not.toContain('undefined');
+    });
+
+    it('shows plotpoint provenance for empty plotpoints and omits legacy empty wrappers', async () => {
+        const chapters = [
+            {
+                chapterNumber: '1',
+                chapterIndex: 0,
+                title: 'Failed Ch1',
+                plotpoints: [],
+                expanded: false,
+                canReExpand: true,
+                model: 'local/basalt'
+            },
+            {
+                chapterNumber: '2',
+                chapterIndex: 1,
+                title: 'Legacy Empty Ch2',
+                plotpoints: [],
+                expanded: false,
+                canReExpand: true
+            }
+        ];
+        const meta = {
+            storyline: 'Empty plot story',
+            chapterCount: 2,
+            createdAt: '2026-08-01T12:00:00Z',
+            status: 'failed'
+        };
+        const story = {
+            id: 1,
+            storyId: 'empty-plot-model-story-1',
+            storyline: 'Empty plot story',
+            title: 'Empty plot story',
+            chapterRequested: 2,
+            chapterCompleted: 0,
+            createdDate: '2026-08-01T12:00:00.000Z',
+            status: 'failed' as const,
+            data: { chapters, meta },
+            isProcessing: false,
+            error: '',
+            isRemote: true
+        };
+        const fetchMock = globalThis.fetch as any;
+        fetchMock.mockImplementation((url: string, init?: any) => {
+            if (!init || init.method === 'GET') {
+                if (url === BASE_URL || url === `${BASE_URL}/`) {
+                    return Promise.resolve(mockResponse(200, { stories: [] }));
+                }
+                return Promise.resolve(mockResponse(200, { chapters, meta }));
+            }
+            return Promise.resolve(mockResponse(200, {}));
+        });
+
+        render(
+            <StoryGeneratorApp
+                configOverrides={{ baseUrl: BASE_URL, pollIntervalMs: POLL_INTERVAL_MS }}
+                initialStore={{ records: [story], selected: story }}
+            />
+        );
+
+        // The latest chapter opens automatically; open the failed chapter too.
+        await waitFor(() => {
+            expect(screen.getByTestId('chapter-1-content')).toBeDefined();
+        });
+        fireEvent.click(screen.getByTestId('chapter-0-toggle'));
+
+        await waitFor(() => {
+            expect(screen.getByTestId('chapter-0-plotpoints-model').textContent).toBe(
+                'Plotpoint model: local/basalt'
+            );
+        });
+        expect(screen.getByTestId('chapter-0-plotpoints').contains(screen.getByTestId('chapter-0-plotpoints-model'))).toBe(
+            true
+        );
+        // Model-only failed entries do not get an empty toggle or empty list.
+        expect(screen.queryByTestId('chapter-0-plotpoints-toggle')).toBeNull();
+        expect(screen.queryByTestId('chapter-0-plotpoints-body')).toBeNull();
+        // A legacy empty chapter without a model remains completely omitted.
+        expect(screen.queryByTestId('chapter-1-plotpoints')).toBeNull();
+        expect(screen.queryByTestId('chapter-1-plotpoints-model')).toBeNull();
+        expect(screen.getByTestId('chapter-0-content').textContent).not.toContain('undefined');
+        expect(screen.getByTestId('chapter-1-content').textContent).not.toContain('undefined');
+    });
+
     // ── Terminate job (the ■ action inside the processing banner) ─────────
     // While the story is processing, the banner carries a Terminate button.
     // Clicking it PATCHes { abortJob: true } to the story URL and retires the

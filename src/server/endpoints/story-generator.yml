@@ -473,6 +473,12 @@ components:
           example:
             - Crew lands on Mars
             - Discovery of the artifact
+        model:
+          type: string
+          description: >-
+            Resolved logical model id that generated this plotline chapter.
+            Omitted for legacy plotpoint records that predate model tracking.
+          example: local/basalt
         expanded:
           type: boolean
           description: >-
@@ -510,6 +516,14 @@ components:
             Time in milliseconds taken by the LLM to generate this chapter.
             Only present when expanded is true.
           example: 45230
+        revisions:
+          type: array
+          description: >-
+            Expansion and rewrite revisions for this chapter, ordered oldest
+            first. Each revision carries its resolved logical model id when
+            model tracking is available; legacy revisions omit it.
+          items:
+            $ref: '#/components/schemas/ExpansionHistoryEntry'
         history:
           type: array
           description: >-
@@ -538,6 +552,12 @@ components:
           type: integer
           description: Word count of the content at the time of this expansion.
           example: 5100
+        model:
+          type: string
+          description: >-
+            Resolved logical model id used for this expansion/rewrite revision.
+            Omitted for legacy revisions that predate model tracking.
+          example: local/basalt
     StoryMeta:
       type: object
       description: Story metadata stored in story.json

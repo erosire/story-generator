@@ -47,7 +47,7 @@ const makeRecord = (overrides: Partial<PersistableStoryEntryShape>): Persistable
 
 // Chapter payload with one expanded chapter (used to verify the structured
 // clone preserves nested revision content).
-const chapterData = (content: string) => ({
+const chapterData = (content: string, models?: { chapter?: string; revision?: string }) => ({
     chapters: [
         {
             chapterNumber: '1',
@@ -56,7 +56,16 @@ const chapterData = (content: string) => ({
             plotpoints: ['plot'],
             expanded: true,
             canReExpand: true,
-            revisions: [{ content, wordCount: 2, generationTimeMs: 100 }]
+            // Optional model metadata is omitted for legacy fixtures.
+            ...(models?.chapter ? { model: models.chapter } : {}),
+            revisions: [
+                {
+                    content,
+                    wordCount: 2,
+                    generationTimeMs: 100,
+                    ...(models?.revision ? { model: models.revision } : {})
+                }
+            ]
         }
     ],
     meta: { storyline: 's', chapterCount: 1, createdAt: '2026-08-01T00:00:00.000Z' }
@@ -71,7 +80,10 @@ describe('storyCache (IndexedDB durable mirror, per-story keys)', () => {
         const records = [
             makeRecord({
                 storyId: 'idb-1',
-                data: chapterData('## Idb Chapter\n\nidb body')
+                data: chapterData('## Idb Chapter\n\nidb body', {
+                    chapter: 'local/basalt',
+                    revision: 'sail/glm5'
+                })
             })
         ];
 
@@ -312,6 +324,18 @@ describe('storyCacheFingerprint (cheap change detection)', () => {
         const withRevisionRemoved = base();
         withRevisionRemoved.data!.chapters[0].revisions = [];
         expect(storyCacheFingerprint(withRevisionRemoved)).not.toBe(before);
+    });
+
+    it('changes when plotpoint or revision model metadata changes without structural edits', () => {
+        const before = storyCacheFingerprint(base());
+
+        const withPlotpointModel = base();
+        withPlotpointModel.data = chapterData('## Ch\n\nbody', { chapter: 'local/basalt' });
+        expect(storyCacheFingerprint(withPlotpointModel)).not.toBe(before);
+
+        const withRevisionModel = base();
+        withRevisionModel.data = chapterData('## Ch\n\nbody', { revision: 'sail/glm5' });
+        expect(storyCacheFingerprint(withRevisionModel)).not.toBe(before);
     });
 
     it('changes when a chapter is added or a chapter expansion flag flips', () => {

@@ -803,8 +803,10 @@ describe('fetchStoryData', () => {
                 title: 'The Beginning',
                 plotpoints: ['Opening scene'],
                 expanded: true,
+                model: 'local/basalt',
                 revisions: [
-                    { content: '## The Beginning\n\nIt was a dark and stormy night...', wordCount: 9, generationTimeMs: 1000 }
+                    { content: '## The Beginning\n\nIt was a dark and stormy night...', wordCount: 9, generationTimeMs: 1000, model: 'sail/glm5' },
+                    { content: '## The Beginning\n\nA rewritten opening.', wordCount: 7, generationTimeMs: 1200, model: 'vultr/glm-5.3' }
                 ]
             },
             {
@@ -1011,6 +1013,67 @@ describe('pollStoryData', () => {
         expect(result.status).toBe('data');
         expect(result.data.chapters.length).toBe(3);
         // onData should have fired once per data-bearing poll (3 times).
+        expect(onData).toHaveBeenCalledTimes(3);
+    });
+
+    it('passes plotpoint and per-revision models through poll data', async () => {
+        const data = {
+            chapters: [
+                {
+                    chapterNumber: '1',
+                    chapterIndex: 0,
+                    title: 'Ch1',
+                    plotpoints: ['plot'],
+                    expanded: true,
+                    canReExpand: true,
+                    model: 'local/basalt',
+                    revisions: [
+                        { content: 'first', wordCount: 5, generationTimeMs: 1000, model: 'sail/glm5' },
+                        { content: 'second', wordCount: 7, generationTimeMs: 2000, model: 'vultr/glm-5.3' }
+                    ]
+                }
+            ],
+            meta: null
+        };
+        const onData = vi.fn();
+
+        const result = await runPollWithResponses([mockResponse(200, data)], {
+            expectedChapterCount: 1,
+            onData
+        });
+
+        expect(result).toEqual({ status: 'data', data });
+        expect(onData).toHaveBeenCalledTimes(1);
+        expect(onData).toHaveBeenCalledWith(data);
+    });
+
+    it('does not treat a model-only refresh as a stable poll', async () => {
+        const makeData = (model: string) => ({
+            chapters: [
+                {
+                    chapterNumber: '1',
+                    chapterIndex: 0,
+                    title: 'Ch1',
+                    plotpoints: ['plot'],
+                    expanded: true,
+                    canReExpand: true,
+                    model: 'local/basalt',
+                    revisions: [{ content: 'body', wordCount: 4, generationTimeMs: 1000, model }]
+                }
+            ],
+            meta: null
+        });
+        const first = makeData('sail/glm5');
+        const refreshed = makeData('vultr/glm-5.3');
+        const onData = vi.fn();
+
+        const result = await runPollWithResponses(
+            [mockResponse(200, first), mockResponse(200, refreshed), mockResponse(200, refreshed)],
+            { expectedChapterCount: 0, onData }
+        );
+
+        expect(result).toEqual({ status: 'data', data: refreshed });
+        expect(fetch).toHaveBeenCalledTimes(3);
         expect(onData).toHaveBeenCalledTimes(3);
     });
 

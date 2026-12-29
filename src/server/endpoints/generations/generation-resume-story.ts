@@ -80,6 +80,7 @@ import {
     callStructured,
     createStoryClient,
     readChapterPayload,
+    resolveStoryClientModel,
     writeChapterPayload
 } from './story-utils';
 // Abort signal from the job registry — a user-requested Terminate (PATCH
@@ -105,7 +106,7 @@ export type ResumableStoryState = {
     databaseDir: string;
     meta: Record<string, any>;
     // Leading chapters passing the create flow's acceptance checks.
-    completeChapters: Array<{ number: string; title: string; plotpoints: string[] }>;
+    completeChapters: Array<{ number: string; title: string; plotpoints: string[]; model?: string }>;
     // Chapters still to generate (target - completeChapters.length) — >= 1.
     remaining: number;
     // Final chapter total after the resume completes.
@@ -174,7 +175,7 @@ export const validateResumableStory = (
     // Complete prefix: stop at the first chapter failing the acceptance
     // checks — generation is sequential, so everything after it is a
     // partial/failed tail to regenerate, never a gap to keep.
-    const chapters: Array<{ number: string; title: string; plotpoints: string[] }> = meta.chapters;
+    const chapters: Array<{ number: string; title: string; plotpoints: string[]; model?: string }> = meta.chapters;
     let completeCount = 0;
     while (completeCount < chapters.length && isChapterPlotlineComplete(chapters[completeCount])) {
         completeCount++;
@@ -229,7 +230,7 @@ export const resumeStoryPlotlines = async (options: ResumeStoryChaptersOptions) 
 
     // Accumulated outline for this run: the complete prefix plus one slot per
     // regenerated chapter, appended as calls succeed.
-    const chapters: Array<{ number: string; title: string; plotpoints: string[] }> = [...completeChapters];
+    const chapters: Array<{ number: string; title: string; plotpoints: string[]; model?: string }> = [...completeChapters];
     let plotAttempts = 0;
 
     // Once failure is committed the run is terminal; the user re-resumes.
@@ -246,10 +247,11 @@ export const resumeStoryPlotlines = async (options: ResumeStoryChaptersOptions) 
             ...meta,
             storyId,
             chapterCount: target,
-            chapters: chapters.map(({ number, title, plotpoints }) => ({
+            chapters: chapters.map(({ number, title, plotpoints, model: chapterModel }) => ({
                 number,
                 title,
-                plotpoints: Array.isArray(plotpoints) ? plotpoints : []
+                plotpoints: Array.isArray(plotpoints) ? plotpoints : [],
+                ...(chapterModel ? { model: chapterModel } : {})
             })),
             validation,
             status
@@ -271,10 +273,11 @@ export const resumeStoryPlotlines = async (options: ResumeStoryChaptersOptions) 
             ...meta,
             storyId,
             chapterCount: target,
-            chapters: chapters.map(({ number, title, plotpoints }) => ({
+            chapters: chapters.map(({ number, title, plotpoints, model: chapterModel }) => ({
                 number,
                 title,
-                plotpoints: Array.isArray(plotpoints) ? plotpoints : []
+                plotpoints: Array.isArray(plotpoints) ? plotpoints : [],
+                ...(chapterModel ? { model: chapterModel } : {})
             })),
             status: 'failed',
             validation: { valid: false, reason: `resume: ${reason}`, attempt: plotAttempts }
@@ -299,6 +302,7 @@ export const resumeStoryPlotlines = async (options: ResumeStoryChaptersOptions) 
     // appending convention, story-utils.ts:280-282) so the model continues
     // from what actually happened instead of continuing blind.
     const client = createStoryClient(clientId);
+    const model = resolveStoryClientModel(client, clientId);
     client.user(STORY_REQUEST_MESSAGE);
     client.assistant(storyline);
 
@@ -347,7 +351,7 @@ export const resumeStoryPlotlines = async (options: ResumeStoryChaptersOptions) 
             '> Do not include plotpoints or events that belong to any other chapter'
         ].join('\n');
 
-        let acceptedChapter: { number: string; title: string; plotpoints: string[] } | null = null;
+        let acceptedChapter: { number: string; title: string; plotpoints: string[]; model?: string } | null = null;
         let chapterFailureReason = `chapter ${chapterLabel} plotpoint generation produced no usable response`;
 
         // 1 initial attempt + MAX_PLOT_ATTEMPTS retries, re-issued verbatim —
@@ -379,7 +383,8 @@ export const resumeStoryPlotlines = async (options: ResumeStoryChaptersOptions) 
             const normalized = {
                 number: String(chapterLabel),
                 title: String(response.title ?? ''),
-                plotpoints: Array.isArray(response.plotpoints) ? response.plotpoints : []
+                plotpoints: Array.isArray(response.plotpoints) ? response.plotpoints : [],
+                model
             };
 
             // Preserve the latest attempt in the chapter's slot so a terminal
@@ -414,7 +419,16 @@ export const resumeStoryPlotlines = async (options: ResumeStoryChaptersOptions) 
                     {
                         id: `call_plotpoint_chapter_${chapterLabel}`,
                         type: 'function',
-                        function: { name: 'respond', arguments: JSON.stringify(acceptedChapter) }
+                        // Keep provenance out of the LLM's tool-call history;
+                        // it is persisted only on plotpoint.json chapters.
+                        function: {
+                            name: 'respond',
+                            arguments: JSON.stringify({
+                                number: acceptedChapter.number,
+                                title: acceptedChapter.title,
+                                plotpoints: acceptedChapter.plotpoints
+                            })
+                        }
                     }
                 ]
             })

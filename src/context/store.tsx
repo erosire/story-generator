@@ -1203,10 +1203,17 @@ export type Chapter = {
     plotpoints: string[]; // plotpoints for this chapter
     expanded: boolean; // true if chapter-XXX.json revisions[] carries non-empty content
     canReExpand: boolean; // true if chapter-XXX.json exists (created by the chapter's own expansion)
+    // Resolved logical model id that generated this chapter's plotpoints.
+    // Optional so legacy plotpoint.json payloads without model metadata still load.
+    model?: string;
     revisions?: Array<{
         content: string; // raw markdown body
         wordCount: number; // word count for this revision
         generationTimeMs: number; // time in ms the LLM took to generate
+        // Resolved logical model id for this expansion/rewrite revision. Keep
+        // per-revision: re-expansion and rewrites may use different models.
+        // Optional for legacy revisions that predate model recording.
+        model?: string;
     }>;
 };
 

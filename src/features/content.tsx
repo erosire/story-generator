@@ -268,6 +268,18 @@ const PlotpointsCount = styled('span', {
     color: theme.textFaint
 });
 
+// Generation provenance is metadata, not story content. Keep it visually
+// secondary while allowing long logical model ids to wrap instead of widening
+// the chapter card. The label is omitted entirely for legacy payloads.
+const PlotpointModelLabel = styled('span', {
+    marginBottom: 10,
+    color: theme.textFaint,
+    fontSize: theme.fontSize.xs,
+    lineHeight: 1.4,
+    overflowWrap: 'anywhere',
+    textAlign: 'right'
+});
+
 // The plotpoints bullet list.
 const PlotpointsOrderedList = styled('ul', {
     margin: 0,
@@ -285,13 +297,31 @@ const PlotpointsWrapper: React.FC<{
     plotpoints: string[];
     defaultOpen: boolean;
     testId: string;
+    // Plotpoint generation model recorded by the server. Optional for legacy
+    // chapters; absence hides the provenance label rather than showing a fallback.
+    model?: string;
     // Provided only when the chapter can be removed; renders the danger
     // "Delete Chapter" control under the plotpoints list while open.
     onDeleteChapter?: () => void;
     // Disables the delete control while a removal request is in flight.
     deleteDisabled?: boolean;
-}> = ({ plotpoints, defaultOpen, testId, onDeleteChapter, deleteDisabled }) => {
+}> = ({ plotpoints, defaultOpen, testId, model, onDeleteChapter, deleteDisabled }) => {
     const [open, setOpen] = React.useState(defaultOpen);
+
+    // Failed/progressive plotline entries can have a recorded model with an
+    // empty plotpoints array. Keep that provenance visible without inventing
+    // an empty toggle, list, or delete control. Legacy empty chapters without
+    // a model remain completely omitted by the caller.
+    if (plotpoints.length === 0) {
+        if (!model) return null;
+        return (
+            <PlotpointsColumn data-testid={testId}>
+                <PlotpointModelLabel data-testid={`${testId}-model`}>
+                    Plotpoint model: {model}
+                </PlotpointModelLabel>
+            </PlotpointsColumn>
+        );
+    }
 
     return (
         <PlotpointsColumn data-testid={testId}>
@@ -309,6 +339,13 @@ const PlotpointsWrapper: React.FC<{
                 {open ? 'Hide' : 'Show'} Plot Points
                 <PlotpointsCount>({plotpoints.length})</PlotpointsCount>
             </Button>
+            {/* Keep the plotpoint model visible even while the bullet list is
+                collapsed; this is separate from the expansion model below. */}
+            {model && (
+                <PlotpointModelLabel data-testid={`${testId}-model`}>
+                    Plotpoint model: {model}
+                </PlotpointModelLabel>
+            )}
             {open && (
                 <PlotpointsList data-testid={`${testId}-body`} className="sg-fade-in">
                     <PlotpointsOrderedList>
@@ -371,7 +408,8 @@ const ChapterMeta: React.FC<{ chapter: any }> = ({ chapter }) => (
 // The bar always renders (expanded or not): when the chapter isn't expanded
 // yet, the left side is empty and the right side still carries the expand/fork
 // actions so the user can trigger expansion. When expanded, a native <select>
-// dropdown lists the revisions (word count + generation time per option).
+// dropdown lists the revisions (word count + generation time + optional model
+// per option), with the active revision's model shown beneath the select.
 // Sticky bar frame — position:sticky pins it to the top of the scroll
 // container (DashboardContent) while reading within a chapter. position:sticky
 // is bounded by the parent (ChapterCard) content box, so the bar scrolls away
@@ -414,6 +452,24 @@ const RevisionSelect = styled('select', {
     outline: 'none'
 });
 
+// Keep the active expansion model visible outside the native dropdown. The
+// picker column lets the model sit below the select without displacing the
+// chapter actions; legacy revisions simply omit this label.
+const RevisionPicker = styled('div', {
+    display: 'flex',
+    flexDirection: 'column',
+    alignItems: 'flex-start',
+    gap: 4,
+    minWidth: 0
+});
+
+const RevisionModelLabel = styled('span', {
+    color: theme.textFaint,
+    fontSize: theme.fontSize.xs,
+    lineHeight: 1.4,
+    overflowWrap: 'anywhere'
+});
+
 // Right-aligned per-chapter action group (re-expand / fork).
 const ChapterStickyBarActions = styled('div', {
     marginLeft: 'auto',
@@ -424,16 +480,18 @@ const ChapterStickyBarActions = styled('div', {
 
 const ChapterStickyBar: React.FC<{
     expanded: boolean;
-    revisions: Array<{ content: string; wordCount: number; generationTimeMs: number }>;
+    revisions: Array<{ content: string; wordCount: number; generationTimeMs: number; model?: string }>;
     activeIndex: number;
     onSelect: (index: number) => void;
     actions: React.ReactNode;
     dropdownActions?: React.ReactNode;
     testId: string;
 }> = ({ expanded, revisions, activeIndex, onSelect, actions, dropdownActions, testId }) => {
-    // Format an option label: "W words · Ts" (time omitted when 0). No
-    // "Revision N" prefix — the dropdown itself communicates "pick a revision".
-    const formatOption = (rev: { wordCount: number; generationTimeMs: number }) => {
+    // Format an option label: "W words · Ts · Model: id" (time/model omitted
+    // when unavailable). No "Revision N" prefix — the dropdown itself
+    // communicates "pick a revision". Each revision carries its own model so
+    // switching revisions also switches the visible expansion provenance.
+    const formatOption = (rev: { wordCount: number; generationTimeMs: number; model?: string }) => {
         const parts = [`${rev.wordCount} words`];
         if (rev.generationTimeMs > 0) {
             parts.push(
@@ -442,27 +500,39 @@ const ChapterStickyBar: React.FC<{
                     : `${(rev.generationTimeMs / 1000).toFixed(1)}s`
             );
         }
+        if (rev.model) {
+            parts.push(`Model: ${rev.model}`);
+        }
         return parts.join(' · ');
     };
+    const activeRevision = revisions[activeIndex];
 
     return (
         <ChapterStickyBarFrame data-testid={`${testId}-bar`}>
             <ChapterStickyBarRow>
                 {/* Left: revision dropdown (only when the chapter is expanded
-                    and has revisions). Left-aligned via natural flex order. */}
+                    and has revisions). The active model remains visible even
+                    when the dropdown is closed; switching updates this label. */}
                 {expanded && revisions.length > 0 && (
-                    <RevisionSelect
-                        value={activeIndex}
-                        onChange={(e) => onSelect(Number(e.target.value))}
-                        data-testid={`${testId}-select`}
-                        className="sg-input"
-                    >
-                        {revisions.map((rev, i) => (
-                            <option key={i} value={i}>
-                                {formatOption(rev)}
-                            </option>
-                        ))}
-                    </RevisionSelect>
+                    <RevisionPicker>
+                        <RevisionSelect
+                            value={activeIndex}
+                            onChange={(e) => onSelect(Number(e.target.value))}
+                            data-testid={`${testId}-select`}
+                            className="sg-input"
+                        >
+                            {revisions.map((rev, i) => (
+                                <option key={i} value={i}>
+                                    {formatOption(rev)}
+                                </option>
+                            ))}
+                        </RevisionSelect>
+                        {activeRevision?.model && (
+                            <RevisionModelLabel data-testid={`${testId}-active-model`}>
+                                Expansion model: {activeRevision.model}
+                            </RevisionModelLabel>
+                        )}
+                    </RevisionPicker>
                 )}
                 {/* Dropdown actions: sits right next to the dropdown (rewrite +
                     and the destructive delete-content button) before the
@@ -1796,15 +1866,16 @@ export const StoryContent: React.FC = React.memo(() => {
                                 The revealed plotpoints area carries the delete-chapter
                                 control (deleteDisabled only while this chapter's own
                                 removal PATCH is in flight). */}
-                            {ch.plotpoints && ch.plotpoints.length > 0 && (
+                            {(ch.plotpoints?.length ?? 0) > 0 || ch.model ? (
                                 <PlotpointsWrapper
-                                    plotpoints={ch.plotpoints}
+                                    plotpoints={ch.plotpoints ?? []}
                                     defaultOpen={!ch.expanded}
                                     testId={`chapter-${i}-plotpoints`}
+                                    model={ch.model}
                                     onDeleteChapter={() => openRemoveDialogue(ch.chapterIndex, ch.title)}
                                     deleteDisabled={removeState.isRemoving && removeState.chapterIndex === ch.chapterIndex}
                                 />
-                            )}
+                            ) : null}
 
                             {/* Sticky per-chapter bar: revision dropdown (left)
                                 + re-expand / fork actions (right). Always shown

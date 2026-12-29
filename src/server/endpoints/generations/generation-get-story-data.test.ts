@@ -182,6 +182,87 @@ describe('generationGetStoryData', () => {
         expect(result.response.meta.createdAt).toBe('2026-07-01T10:00:00.000Z');
     });
 
+    it('projects stored plotpoint and revision models while omitting legacy fields', async () => {
+        const storyId = `test-get-story-models-${Date.now()}`;
+        createdStoryIds.push(storyId);
+        const storyboardDir = getStoryboardDir(storyId);
+        const chapterDir = path.join(storyboardDir, 'chapter');
+        fs.mkdirSync(chapterDir, { recursive: true });
+
+        fs.writeFileSync(
+            path.join(storyboardDir, 'plotpoint.json'),
+            JSON.stringify({
+                storyId,
+                storyline: 'Model provenance fixture',
+                chapterCount: 2,
+                createdAt: '2026-07-01T10:00:00.000Z',
+                chapters: [
+                    { number: '1', title: 'One', plotpoints: ['p1'], model: 'local/plotline-A' },
+                    { number: '2', title: 'Two', plotpoints: ['p2'] }
+                ]
+            }),
+            'utf-8'
+        );
+
+        const payload = (chapterIndex: number, revisions: any[]) => ({
+            storyId,
+            storyline: 'Model provenance fixture',
+            chapterCount: 2,
+            chapterNumber: String(chapterIndex + 1),
+            chapterIndex,
+            title: chapterIndex === 0 ? 'One' : 'Two',
+            plotpoints: chapterIndex === 0 ? ['p1'] : ['p2'],
+            context: { appending: [], request: '> Expand' },
+            config: { systemInstructions: 'test', openingMessage: 'test' },
+            revisions
+        });
+        fs.writeFileSync(
+            path.join(chapterDir, 'chapter-001.json'),
+            JSON.stringify(
+                payload(0, [
+                    { content: 'first expansion', wordCount: 2, generationTimeMs: 10, model: 'local/expand-A' },
+                    { content: 'rewrite', wordCount: 1, generationTimeMs: 20, model: 'local/rewrite-B' }
+                ])
+            ),
+            'utf-8'
+        );
+        fs.writeFileSync(
+            path.join(chapterDir, 'chapter-002.json'),
+            JSON.stringify(payload(1, [{ content: 'legacy revision', wordCount: 2, generationTimeMs: 5 }])),
+            'utf-8'
+        );
+
+        const result = await generationGetStoryData(mockContext, createMockParameters(storyId), { root: projectRoot });
+
+        expect(result.status).toBe(200);
+        expect(result.response.chapters).toEqual([
+            {
+                chapterNumber: '1',
+                chapterIndex: 0,
+                title: 'One',
+                plotpoints: ['p1'],
+                model: 'local/plotline-A',
+                expanded: true,
+                canReExpand: true,
+                revisions: [
+                    { content: 'first expansion', wordCount: 2, generationTimeMs: 10, model: 'local/expand-A' },
+                    { content: 'rewrite', wordCount: 1, generationTimeMs: 20, model: 'local/rewrite-B' }
+                ]
+            },
+            {
+                chapterNumber: '2',
+                chapterIndex: 1,
+                title: 'Two',
+                plotpoints: ['p2'],
+                expanded: true,
+                canReExpand: true,
+                revisions: [{ content: 'legacy revision', wordCount: 2, generationTimeMs: 5 }]
+            }
+        ]);
+        expect(result.response.chapters[1]).not.toHaveProperty('model');
+        expect(result.response.chapters[1].revisions[0]).not.toHaveProperty('model');
+    });
+
     it('should return chapters with expanded=false when chapter files do not exist yet', async () => {
         const storyId = `test-pending-chapters-${Date.now()}`;
         createdStoryIds.push(storyId);
