@@ -66,13 +66,14 @@ jobs:
 
       # Committed script instead of an inline `EOF` heredoc: this monorepo only
       # ever runs repo code through vite / vite-node / vitest (AGENTS.md
-      # "Runtime / runner policy" (a)), and vite-node is a declared
-      # devDependency of this package, so npx resolves it from the local
-      # node_modules/.bin in the standalone-mirror context of this workflow
-      # (which installs with npm, not yarn). The script is idempotent: a second
-      # run leaves package.json byte-identical.
+      # "Runtime / runner policy" (a)). This step runs BEFORE `npm install`, so
+      # there is no local node_modules yet: npx fetches vite-node itself, and
+      # `--config scripts/ci-strip-dep.vite.config.ts` overrides the project's
+      # vite.config.ts (whose `vite` / `@vitejs/plugin-react` imports are not
+      # installed yet and made vite-node fail with UNRESOLVED_IMPORT). The
+      # script is idempotent: a second run leaves package.json byte-identical.
       - name: Strip server-only dependency
-        run: npx vite-node scripts/ci-strip-dep.ts
+        run: npx vite-node --config scripts/ci-strip-dep.vite.config.ts scripts/ci-strip-dep.ts
 
       # --legacy-peer-deps: npm's strict peer resolver crashes with
       # "Cannot read properties of null (reading 'edgesOut')" on this

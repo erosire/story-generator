@@ -10,10 +10,12 @@
  * WHY A COMMITTED SCRIPT AND NOT AN INLINE `node <<'EOF'` HEREDOC
  * This monorepo runs only on `vite` / `vite-node` / `vitest` — raw `node` is
  * never a runner for repo code (AGENTS.md "Runtime / runner policy" (a)). The
- * workflow now invokes `npx vite-node scripts/ci-strip-dep.ts`; `npx` rather
- * than `yarn` because this file is executed in the standalone-mirror context,
- * where the install is plain `npm install` and `vite-node` is a declared
- * devDependency resolved from the local `node_modules/.bin`.
+ * workflow now invokes `npx vite-node --config scripts/ci-strip-dep.vite.config.ts
+ * scripts/ci-strip-dep.ts`; `npx` rather than `yarn` because this file is
+ * executed in the standalone-mirror context, where the install is plain
+ * `npm install`. The step runs BEFORE `npm install`, so npx fetches vite-node
+ * itself and the explicit `--config` bypasses `vite.config.ts` (which imports
+ * `vite` and `@vitejs/plugin-react`, not installed at this point).
  *
  * WHY A PER-PACKAGE COPY RATHER THAN ONE SHARED SCRIPT
  * `distribution/story-generator` and `distribution/comfy-dashboard` are each
