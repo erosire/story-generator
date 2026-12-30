@@ -84,28 +84,13 @@ export const EXPAND_TIMEOUT_MS = 15 * 60 * 1000; // 15 minutes
 // ---------------------------------------------------------------------------
 
 /** Minimum word count for each expanded chapter. */
-export const MIN_WORDS_PER_CHAPTER = 4000;
+export const MIN_WORDS_PER_CHAPTER = 3500;
 
 /** Target word count stated in the expansion prompt to the LLM. */
-export const TARGET_WORD_COUNT_PROMPT = 8000;
+export const TARGET_WORD_COUNT_PROMPT = '10,000';
 
 /** Minimum plotpoints per chapter requested in the plot outline prompt. */
-export const MIN_PLOTPOINTS_PER_CHAPTER = 10;
-
-/**
- * Assistant prefill for EVERY chapter expansion call (expandChapter in
- * story-utils.ts → structure()/format() assistantPrefill).
- *
- * Prefix-completion technique: the prefill is sent as the FINAL message of
- * the request — a fake, truncated assistant response `{ role: 'assistant',
- * content: 'Chapter ' }`. The model CONTINUES that turn instead of starting
- * its own, so the generated response begins with the prefill verbatim and
- * completes the rest of the chapter itself.
- *
- * Deliberately JUST 'Chapter ' (one trailing space) — no chapter number and
- * no title: the title is left entirely to the model.
- */
-export const EXPANSION_ASSISTANT_PREFILL = 'Chapter ';
+export const MIN_PLOTPOINTS_PER_CHAPTER = 15;
 
 // ---------------------------------------------------------------------------
 // Validation

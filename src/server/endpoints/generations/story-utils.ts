@@ -51,6 +51,9 @@ export type ExpandChapterResult = {
     operation?: ExpansionOperation;
 };
 
+/** Count words using the same whitespace rules for streaming and final revisions. */
+export const countChapterWords = (content: string): number => content.split(/\s+/).filter(Boolean).length;
+
 type StoredChapterRevision = {
     content: string;
     wordCount: number;
@@ -650,6 +653,13 @@ const expandChapterInternal = async (opts: {
         assertStoryExists();
         attempts++;
 
+        // Tell the model how short the previous attempt was instead of
+        // reissuing the identical prompt on every retry.
+        const attemptRequest =
+            wordCount > 0 && minWords && wordCount < minWords
+                ? `${request}\n\nPrevious attempt produced ${wordCount} words. The chapter must be at least ${minWords} words; aim for ${TARGET_WORD_COUNT_PROMPT} words.`
+                : request;
+
         // Clone client so we can add context messages without affecting the original
         const contextClient = client.clone();
 
@@ -676,7 +686,7 @@ const expandChapterInternal = async (opts: {
                 response: { title, content }
             } = await Promise.race([
                 callStructured(contextClient, {
-                    request,
+                    request: attemptRequest,
                     response: Type.Object({
                         title: Type.String({ description: 'the title of the expanded chapter' }),
                         content: Type.String({ description: 'the content of the expanded chapter' })
@@ -729,7 +739,7 @@ const expandChapterInternal = async (opts: {
                                 // the new empty array on the final write.
                                 chapterJson.revisions = migrateChapterRevisions(chapterJson);
                                 discardLegacyChapterFields(chapterJson);
-                                const progressiveWordCount = progressiveContent.split(/\s+/).filter(Boolean).length;
+                                const progressiveWordCount = countChapterWords(progressiveContent);
                                 // Only an index explicitly owned by this operation can
                                 // be updated. Copied streaming entries, including
                                 // same-model ones, always remain untouched.
@@ -762,7 +772,7 @@ const expandChapterInternal = async (opts: {
                             }
 
                             console.log(
-                                `Chapter ${chapterNumber} (progressive, ${progressiveContent.split(' ').length} words) written to ${chapterFilePath}`
+                                `Chapter ${chapterNumber} (progressive, ${countChapterWords(progressiveContent)} words) written to ${chapterFilePath}`
                             );
                         }
                     }
@@ -812,7 +822,7 @@ const expandChapterInternal = async (opts: {
             content = '';
             wordCount = 0;
         } else {
-            wordCount = content.split(' ').length;
+            wordCount = countChapterWords(content);
         }
 
         if (typeof title !== 'string' || title.length === 0) {
@@ -918,14 +928,14 @@ export const expandChapter = async (
 export const buildExpandRequest = (chapterNumber: string, chapterTitle: string): string => {
     return [
         '> As the world best-selling novel author, you must do the followings:',
-        `- The chapter must be at least ${TARGET_WORD_COUNT_PROMPT} words!`,
+        `- The chapter must be minimum of ${TARGET_WORD_COUNT_PROMPT} words!`,
         `- Expand the chapter "${chapterNumber}: ${chapterTitle}", using the plotpoints provided for the chapter.`,
-        '- You must follow each of the plotpoint provided beat for beat while filling in the blanks.',
-        '- Make sure every event in the expanded chapter are written in highly graphical explicit details!',
+        '- You must follow each of the plotpoint provided closely, expanding on it and filling in the blank between each of the plotpoints.',
+        '- Make sure every actions in the expanded chapter are written in highly graphical explicit details!',
         '- Describe everything in a slow-paced vivid imagery. Expand on every single detail without skipping or glossing over.',
         '- Do not output a wall of text! Must use short and long paragraphs, putting emphasis on dialogues and descriptions',
-        '- Must be written in active tone of voice. Dialogue-driven story.',
-        '- Always show the story, do not tell it! Every action described in full sensory-rich details, including sounds.',
+        '- Must be written in active tone of voice.',
+        '- Always show the story, do not tell it! Every action is described in full sensory-rich details, including sounds, sights, tastes.',
         `- The chapter must be at least ${TARGET_WORD_COUNT_PROMPT} words!`,
         '- The chapter must starts from the first plotpoint provided',
         '- The chapter must NOT contains plotpoints from different chapters',
@@ -1294,7 +1304,7 @@ export const writeChapterFiles = (opts: {
         const revisionModel = model || placeholderModel;
         const newRevision: StoredChapterRevision = {
             content: result.content,
-            wordCount: result.content.split(' ').length,
+            wordCount: countChapterWords(result.content),
             generationTimeMs,
             ...(revisionModel ? { model: revisionModel } : {})
         };

@@ -549,13 +549,12 @@ describe('generationCreateNewStory', () => {
     // Expansion fixture constants — the stub below answers every
     // "Expand the chapter" prompt with this exact title/content pair; the
     // module-level config mock in the vi.mock factory answers identically
-    // (MIN_WORDS_PER_CHAPTER is mocked at 3000; this content is 3509 words,
+    // (MIN_WORDS_PER_CHAPTER is mocked at 3000; this content is 3508 words,
     // so the expansion passes the quality gate on its first attempt).
     const EXPANSION_TITLE = 'Expanded Chapter';
     const EXPANSION_CONTENT = 'This is the expanded content of the chapter. ' + 'word '.repeat(3500);
-    // wordCount as writeChapterFiles computes it: content.split(' ').length
-    // (the trailing 'word ' adds one empty final split element).
-    const EXPANSION_WORD_COUNT = EXPANSION_CONTENT.split(' ').length;
+    // Match the shared whitespace-based count used by writeChapterFiles.
+    const EXPANSION_WORD_COUNT = EXPANSION_CONTENT.split(/\s+/).filter(Boolean).length;
 
     // Shared LLM stub for the auto-expand tests: ONE client instance (every
     // createStoryClient call in both the plotline flow and the chain funnels

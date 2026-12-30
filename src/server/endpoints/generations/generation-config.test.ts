@@ -180,18 +180,6 @@ describe('generation sampling defaults', () => {
     });
 });
 
-describe('EXPANSION_ASSISTANT_PREFILL', () => {
-    it('is exactly "Chapter " — one trailing space, no number, no title', async () => {
-        // Prefix-completion contract pinned against the REAL (unmocked) config:
-        // the literal is mirrored in story-utils.test.ts's generation-config
-        // mock, where expandChapter's assistantPrefill passthrough is asserted
-        // against the same literal. The trailing space is load-bearing —
-        // 'Chapter' alone would run the prefill into the model's next token.
-        const { EXPANSION_ASSISTANT_PREFILL } = await import('./generation-config');
-        expect(EXPANSION_ASSISTANT_PREFILL).toBe('Chapter ');
-    });
-});
-
 describe('standard gateway client construction', () => {
     // The standard client is module-private; its construction is pinned
     // through the mocked simpleClient/simpleConfig factories (single call per

@@ -44,6 +44,7 @@ import {
 import {
     buildExpandRequest,
     buildExpansionContext,
+    countChapterWords,
     createStoryClient,
     decrementPlotpointChapterCompleted,
     expandChapter,
@@ -966,7 +967,7 @@ export const reExpandChapter = async (options: {
         });
 
         console.log(
-            `Chapter ${currentChapterNumber} re-expansion complete for storyId: ${storyId} (${result.content.split(' ').length} words, ${generationTimeMs}ms)`
+            `Chapter ${currentChapterNumber} re-expansion complete for storyId: ${storyId} (${countChapterWords(result.content)} words, ${generationTimeMs}ms)`
         );
 
         // ── Propagate updated context to the next chapter ──────────────────────
@@ -1198,6 +1199,6 @@ const rewriteChapterBg = async (options: {
     });
 
     console.log(
-        `Chapter ${chapterNumber} rewrite complete for storyId: ${storyId} (${result.content.split(' ').length} words, ${generationTimeMs}ms)`
+        `Chapter ${chapterNumber} rewrite complete for storyId: ${storyId} (${countChapterWords(result.content)} words, ${generationTimeMs}ms)`
     );
 };

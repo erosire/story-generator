@@ -15,6 +15,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { MIN_WORDS_PER_CHAPTER, PREVIOUS_EXPANDED_CHAPTERS, STORY_REQUEST_MESSAGE, DATABASE_BASE_DIR } from './generation-config';
 import {
+    countChapterWords,
     createStoryClient,
     expandChapter,
     isChapterRevisionFinalized,
@@ -312,7 +313,7 @@ export const forkStory = async (options: ForkStoryOptions) => {
         // Replace current chapter's entry with expanded content for next chapter's context
         appending[i] = `## ${result.title}\n\n${result.content}`;
 
-        console.log(`[FORK] Chapter ${number} expanded (${result.content.split(' ').length} words, ${generationTimeMs}ms)`);
+        console.log(`[FORK] Chapter ${number} expanded (${countChapterWords(result.content)} words, ${generationTimeMs}ms)`);
     }
 
     console.log(`[FORK] Story generation complete for forked story '${newStoryId}' (source: '${sourceStoryId}', fork from chapter ${chapterIndex})`);

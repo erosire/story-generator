@@ -1304,7 +1304,7 @@ describe('generationUpdateChapter', () => {
             fs.writeFileSync(chapterPath, JSON.stringify(payload), 'utf-8');
 
             const finalContent = 'B final ' + 'word '.repeat(3500);
-            const finalWordCount = finalContent.split(' ').length;
+            const finalWordCount = finalContent.split(/\s+/).filter(Boolean).length;
             let resolveExpansion!: (value: any) => void;
             const expansionResponse = new Promise<any>((resolve) => {
                 resolveExpansion = resolve;

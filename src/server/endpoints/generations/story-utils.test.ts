@@ -63,6 +63,7 @@ vi.mock('@runtime/data/prompts', () => ({
 }));
 
 import {
+    countChapterWords,
     expandChapter,
     remapExpansionOperations,
     resolveStoryClientModel,
@@ -147,6 +148,13 @@ const seedChapterJson = (chapterDir: string, revisions: any[], title = 'The Begi
 const readChapterJson = (chapterDir: string): any =>
     JSON.parse(fs.readFileSync(path.join(chapterDir, 'chapter-001.json'), 'utf-8'));
 
+describe('countChapterWords', () => {
+    it('uses whitespace consistently across spaces, newlines, and tabs', () => {
+        expect(countChapterWords('one two\n\nthree\tfour ')).toBe(4);
+        expect(countChapterWords('')).toBe(0);
+    });
+});
+
 describe('expandChapter retry budget (MAX_EXPAND_ATTEMPTS)', () => {
     beforeEach(() => {
         vi.spyOn(console, 'log').mockImplementation(() => {});
@@ -161,7 +169,7 @@ describe('expandChapter retry budget (MAX_EXPAND_ATTEMPTS)', () => {
     });
 
     it('stops after 1 initial attempt + MAX_EXPAND_ATTEMPTS retries when content stays below minWords, then THROWS (no best-effort keep)', async () => {
-        // Every attempt returns 51 words (below the 100-word minimum) — the
+        // Every attempt returns 50 words (below the 100-word minimum) — the
         // pre-fix loop would retry forever. The budget must stop it, and the
         // quality-gate failure must TERMINATE (throw) rather than keep the
         // short chapter — a kept short chapter would poison the next
@@ -174,13 +182,15 @@ describe('expandChapter retry budget (MAX_EXPAND_ATTEMPTS)', () => {
         seedChapterJson(chapterDir, []);
 
         await expect(expandChapter({ ...baseOpts(chapterDir, 100), client })).rejects.toThrow(
-            'Chapter 1 expansion produced only 51 words (minimum: 100) after 11 attempt(s) ' +
+            'Chapter 1 expansion produced only 50 words (minimum: 100) after 11 attempt(s) ' +
                 '(retry budget MAX_EXPAND_ATTEMPTS=10 exhausted)'
         );
 
         // 1 initial + 10 retries = exactly 11 calls, then the loop stops.
         expect(MAX_EXPAND_ATTEMPTS).toBe(10);
         expect(format).toHaveBeenCalledTimes(11);
+        expect(format.mock.calls[1][0].request).toContain('Previous attempt produced 50 words');
+        expect(format.mock.calls[1][0].request).toContain('at least 100 words');
 
         // ROLLBACK: the chapter returns to plotlines-only. The per-attempt
         // .md write persisted the short content, so rollback must REMOVE it.
@@ -212,7 +222,7 @@ describe('expandChapter retry budget (MAX_EXPAND_ATTEMPTS)', () => {
         await expect(
             expandChapter({ ...baseOpts(chapterDir, 100), client, model: 'local/new' })
         ).rejects.toThrow(
-            'Chapter 1 expansion produced only 51 words (minimum: 100) after 11 attempt(s) ' +
+            'Chapter 1 expansion produced only 50 words (minimum: 100) after 11 attempt(s) ' +
                 '(retry budget MAX_EXPAND_ATTEMPTS=10 exhausted)'
         );
         expect(format).toHaveBeenCalledTimes(11);
@@ -247,7 +257,7 @@ describe('expandChapter retry budget (MAX_EXPAND_ATTEMPTS)', () => {
         await expect(
             expandChapter({ ...baseOpts(chapterDir, 100), client, model: 'local/new' })
         ).rejects.toThrow(
-            'Chapter 1 expansion produced only 51 words (minimum: 100) after 11 attempt(s) ' +
+            'Chapter 1 expansion produced only 50 words (minimum: 100) after 11 attempt(s) ' +
                 '(retry budget MAX_EXPAND_ATTEMPTS=10 exhausted)'
         );
         expect(format).toHaveBeenCalledTimes(11);
