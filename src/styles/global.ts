@@ -63,8 +63,14 @@ const sheet = `
 .sg-input:focus { outline: none; border-color: ${theme.accent}; background-color: ${theme.surface3}; }
 .sg-input:disabled { opacity: 0.55; cursor: not-allowed; }
 
-/* Header client dropdown — plain inline text with no boxed control frame.
-   The native select still opens its options popup on click. colorScheme:"dark"
+/* Header client dropdown — the selected-model label sets the exact width and
+   the transparent native select overlays it. Hover/focus color is applied to
+   the wrapper because the native control itself is invisible. */
+.sg-client-select { color: ${theme.text}; }
+.sg-client-select:hover,
+.sg-client-select:focus-within { color: ${theme.accent}; }
+
+/* The native select still opens its options popup on click. colorScheme:"dark"
    remains INLINE on the element (features/header.tsx ClientSelect) for the
    UA-drawn popup. */
 .sg-select {

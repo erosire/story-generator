@@ -78,19 +78,37 @@ const HeaderTitle = styled('span', {
     userSelect: 'none' as const
 });
 
-// Top-right LLM client dropdown. `marginLeft: 'auto'` pushes it to the right
-// edge of the flex header row (toggle + title sit on the left). The sg-select
-// rules remove the boxed control treatment, leaving plain inline text; clicking
-// the native select still opens its options popup.
-// The dark `colorScheme` stays an INLINE style (see the render call): the
-// UA-drawn options popup reads it from the element.
-const ClientSelect = styled('select', {
-    marginLeft: 'auto',
+// Top-right LLM client dropdown. The visible selected-model label shrink-wraps
+// the control, while the transparent native select overlays it exactly. Longer
+// option names can therefore never widen the closed selector.
+const ClientSelectContainer = styled('div', {
+    position: 'relative' as const,
+    display: 'inline-block',
+    flex: '0 0 auto',
+    marginLeft: 'auto'
+});
+const ClientSelectText = styled('span', {
+    display: 'block',
+    whiteSpace: 'nowrap',
+    userSelect: 'none' as const,
+    pointerEvents: 'none' as const,
     fontFamily: theme.fontSans,
     fontSize: theme.fontSize.md,
-    fontWeight: 500,
+    fontWeight: 500
+});
+const ClientSelect = styled('select', {
+    position: 'absolute' as const,
+    inset: 0,
+    width: '100%',
+    height: '100%',
+    margin: 0,
+    padding: 0,
+    opacity: 0,
     cursor: 'pointer',
-    outline: 'none'
+    outline: 'none',
+    fontFamily: theme.fontSans,
+    fontSize: theme.fontSize.md,
+    fontWeight: 500
 });
 
 // Inner header controls that access the store (must be inside the provider).
@@ -277,24 +295,28 @@ export const HeaderControls: React.FC<{
                 {selected?.storyName || selected?.title || 'Story Generator'}
             </HeaderTitle>
 
-            {/* Top-right client dropdown — plain inline text from .sg-select
-                (global.ts); the dark colorScheme stays INLINE for the UA-drawn
-                options popup. */}
-            <ClientSelect
-                value={store.config.clientId}
-                onChange={(e) => handleClientChange(e.target.value)}
-                data-testid="client-select"
-                aria-label="LLM client"
-                title="LLM client used for generation"
-                className="sg-select"
-                style={{ colorScheme: 'dark' }}
-            >
-                {clientOptions.map((option) => (
-                    <option key={option} value={option}>
-                        {option}
-                    </option>
-                ))}
-            </ClientSelect>
+            {/* The selected-model label sets the exact display width; the
+                transparent native select overlays it and opens the dark popup. */}
+            <ClientSelectContainer className="sg-client-select">
+                <ClientSelectText data-testid="client-select-label" aria-hidden="true">
+                    {store.config.clientId}
+                </ClientSelectText>
+                <ClientSelect
+                    value={store.config.clientId}
+                    onChange={(e) => handleClientChange(e.target.value)}
+                    data-testid="client-select"
+                    aria-label="LLM client"
+                    title="LLM client used for generation"
+                    className="sg-select"
+                    style={{ colorScheme: 'dark' }}
+                >
+                    {clientOptions.map((option) => (
+                        <option key={option} value={option}>
+                            {option}
+                        </option>
+                    ))}
+                </ClientSelect>
+            </ClientSelectContainer>
 
             {/* Rename dialog — the STANDARD PATTERN rework: Dialog.Header
                 carries the title ("Rename story" → the aria-labelledby id

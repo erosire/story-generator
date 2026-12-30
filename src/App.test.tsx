@@ -183,6 +183,14 @@ describe('StoryGeneratorApp', () => {
         const clientSelect = screen.getByTestId('client-select') as HTMLSelectElement;
         expect(clientSelect).toBeDefined();
         expect(clientSelect.value).toBe('local/basalt');
+        const clientLabel = screen.getByTestId('client-select-label');
+        expect(clientLabel.textContent).toBe('local/basalt');
+        expect(clientSelect.parentElement?.contains(clientLabel)).toBe(true);
+        // The selected label alone determines the closed control's width; the
+        // native select is an absolute overlay and cannot size it to other options.
+        expect(readEmotionRule(clientSelect)).toContain('position:absolute');
+        expect(readEmotionRule(clientSelect)).toContain('width:100%');
+        expect(readEmotionRule(clientLabel)).toContain('white-space:nowrap');
         // The native select opts into the dark color scheme (inline, so the UA
         // paints the options popup dark) and carries the plain-text sg-select
         // class hook.
@@ -237,6 +245,7 @@ describe('StoryGeneratorApp', () => {
         // Pick a different LLM client.
         fireEvent.change(clientSelect, { target: { value: 'sail/glm5' } });
         expect(clientSelect.value).toBe('sail/glm5');
+        expect(screen.getByTestId('client-select-label').textContent).toBe('sail/glm5');
 
         // Focus the storyline input to reveal the controls, fill the form, generate.
         fireEvent.focus(screen.getByTestId('storyline-input'));
