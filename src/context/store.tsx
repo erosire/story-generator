@@ -43,27 +43,44 @@ type StoryRecencyFields = {
     lastUpdatedAt?: string;
 };
 
-/**
- * Return the newest usable story activity timestamp for every recency consumer.
- * Local actions, server-side plotpoint updates, and creation all participate;
- * missing or invalid values are ignored and the existing empty-string fallback
- * is retained when no timestamp is available. ISO timestamps are compared
- * lexicographically, matching the sidebar's previous createdDate fallback.
- */
-export const storyRecencyAt = (entry: StoryRecencyFields): string =>
-    [entry.lastActionedAt, entry.lastUpdatedAt, entry.createdDate]
-        .filter(
-            (timestamp): timestamp is string =>
-                typeof timestamp === 'string' && timestamp.length > 0 && !Number.isNaN(Date.parse(timestamp))
-        )
-        .sort((a, b) => b.localeCompare(a))[0] ?? '';
-
-// Numeric form keeps cache eviction and IndexedDB recovery on exactly the same
-// recency key as the sidebar while treating malformed/missing dates as oldest.
-const storyRecencyTime = (entry: StoryRecencyFields): number => {
-    const parsed = Date.parse(storyRecencyAt(entry));
-    return Number.isNaN(parsed) ? 0 : parsed;
+type StoryRecencyCandidate = {
+    timestamp: string;
+    epochMs: number;
 };
+
+// Select by epoch time rather than ISO text: fractional precision and timezone
+// offsets do not have a reliable lexicographic chronological order. Equal
+// instants use the timestamp text as a deterministic tie-break.
+const selectStoryRecency = (entry: StoryRecencyFields): StoryRecencyCandidate | null => {
+    let selected: StoryRecencyCandidate | null = null;
+    for (const timestamp of [entry.lastActionedAt, entry.lastUpdatedAt, entry.createdDate]) {
+        if (typeof timestamp !== 'string' || timestamp.length === 0) continue;
+        const epochMs = Date.parse(timestamp);
+        if (!Number.isFinite(epochMs)) continue;
+        if (
+            !selected ||
+            epochMs > selected.epochMs ||
+            (epochMs === selected.epochMs && timestamp.localeCompare(selected.timestamp) > 0)
+        ) {
+            selected = { timestamp, epochMs };
+        }
+    }
+    return selected;
+};
+
+/** Return the newest usable timestamp text, or the legacy empty fallback. */
+export const storyRecencyAt = (entry: StoryRecencyFields): string =>
+    selectStoryRecency(entry)?.timestamp ?? '';
+
+/** Return the newest epoch time, with malformed/missing values treated as oldest. */
+export const storyRecencyTime = (entry: StoryRecencyFields): number =>
+    selectStoryRecency(entry)?.epochMs ?? 0;
+
+// Shared ascending comparator for cache eviction and the reverse form for the
+// sidebar/recovery. Equal epochs return 0 so the stable sort preserves the
+// deterministic input order instead of reordering equivalent ISO spellings.
+export const compareStoryRecency = (a: StoryRecencyFields, b: StoryRecencyFields): number =>
+    storyRecencyTime(a) - storyRecencyTime(b);
 
 // ── localStorage helpers ──────────────────────────────────────────────
 const STORAGE_KEY_STORY = 'storyGenerator:lastStoryId';
@@ -625,7 +642,7 @@ const buildShedRung = (entry: PersistableStoryEntry, rung: number): PersistableS
 // the sidebar. Stories with no usable timestamp sort first (we know least
 // about them, so they are the safest to shed).
 const oldestFirst = (a: PersistableStoryEntry, b: PersistableStoryEntry): number =>
-    storyRecencyTime(a) - storyRecencyTime(b);
+    compareStoryRecency(a, b);
 
 // Per-story persistence state — WHAT IS CURRENTLY IN THE STORY'S KEY. The
 // fingerprint is the cheap structural signature (storyCacheFingerprint —
@@ -864,7 +881,7 @@ const removeLegacyBlob = (): void => {
  * full cache would mark the new story as "cache write failed" even though
  * plenty of shedable content exists. When
  * a story failed its own ladder, the OLDEST cached stories (recency key:
- * storyRecencyAt — the sidebar's shared sort key) are degraded
+ * compareStoryRecency — the sidebar's shared sort key) are degraded
  * ONE RUNG at a time (trim revision history → metadata-only), retrying the
  * failed story's full ladder after each step, until it fits or nothing
  * shedable remains. This is the old single-blob ladder's space-reclaiming
@@ -1056,7 +1073,7 @@ export const loadRecordsFromIdbMirror = async (): Promise<StoryEntry[] | null> =
         // returns key-lexicographic order, which is meaningless for records.
         return mirrored
             .map((entry) => rehydratePersistable(entry as PersistableStoryEntry))
-            .sort((a, b) => storyRecencyTime(b) - storyRecencyTime(a));
+            .sort((a, b) => compareStoryRecency(b, a));
     } catch {
         return null;
     }
@@ -1275,8 +1292,8 @@ export type StoryEntry = {
     // count: selecting a story or reading its content is read-only (GET) and
     // must never change this timestamp. Deliberately NOT the server's
     // last-modified time either: background generation writes, poll
-    // refreshes, and list syncs NEVER touch this field. storyRecencyAt combines
-    // it with lastUpdatedAt and createdDate for the sidebar's "most recently
+    // refreshes, and list syncs NEVER touch this field. The shared recency
+    // comparator combines it with lastUpdatedAt and createdDate for the sidebar's "most recently
     // active on top" ordering. Optional: entries that predate the feature
     // (legacy localStorage cache, freshly synced server stories) have undefined.
     // Persisted with the records cache so the ordering survives page reloads.

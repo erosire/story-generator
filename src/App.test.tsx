@@ -707,6 +707,85 @@ describe('StoryGeneratorApp', () => {
         expect(readSidebarOrder()).toEqual(['story-tab-updated-story', 'story-tab-recent-story']);
     });
 
+    it('reorders through a real list sync using numeric mixed-precision timestamps', async () => {
+        const makeStory = (id: number, storyId: string, createdDate: string, lastUpdatedAt: string) => ({
+            id,
+            storyId,
+            storyName: `${storyId} title`,
+            title: `${storyId} title`,
+            storyline: '',
+            chapterRequested: 1,
+            chapterCompleted: 0,
+            createdDate,
+            lastUpdatedAt,
+            data: { chapters: [], meta: null },
+            status: 'generating' as const,
+            isProcessing: false,
+            error: '',
+            isRemote: true
+        });
+        const recent = makeStory(1, 'recent-story', '2026-08-03T00:00:00Z', '2026-08-04T00:00:00Z');
+        const older = makeStory(2, 'older-story', '2026-08-01T00:00:00Z', '2026-08-01T00:00:00Z');
+        let resolveList!: (response: any) => void;
+        const listResponse = new Promise<any>((resolve) => {
+            resolveList = resolve;
+        });
+        const fetchMock = globalThis.fetch as any;
+        fetchMock.mockImplementation((url: string, init?: any) => {
+            if (!init || init.method === 'GET') {
+                if (url === BASE_URL || url === `${BASE_URL}/`) return listResponse;
+                return Promise.resolve(mockResponse(200, { chapters: [], meta: null }));
+            }
+            return Promise.resolve(mockResponse(200, {}));
+        });
+
+        render(
+            <StoryGeneratorApp
+                configOverrides={{ baseUrl: BASE_URL, pollIntervalMs: POLL_INTERVAL_MS }}
+                initialStore={{ records: [recent, older] }}
+            />
+        );
+        expect(readSidebarOrder()).toEqual(['story-tab-recent-story', 'story-tab-older-story']);
+        await waitFor(() => {
+            expect(
+                fetchMock.mock.calls.some(
+                    ([url, init]: any[]) => (url === BASE_URL || url === `${BASE_URL}/`) && (!init || init.method === 'GET')
+                )
+            ).toBe(true);
+        });
+
+        // mergeServerStoryList receives a newer server mtime for the older
+        // story. The .500 fraction must beat the whole-second timestamp
+        // numerically, rather than losing to it through ISO text ordering.
+        resolveList(
+            mockResponse(200, {
+                stories: [
+                    {
+                        storyId: 'recent-story',
+                        storyName: 'recent-story title',
+                        chapterRequested: 1,
+                        chapterCompleted: 0,
+                        createdDate: recent.createdDate,
+                        lastUpdatedDate: '2026-08-04T00:00:00Z',
+                        status: 'generating'
+                    },
+                    {
+                        storyId: 'older-story',
+                        storyName: 'older-story title',
+                        chapterRequested: 1,
+                        chapterCompleted: 0,
+                        createdDate: older.createdDate,
+                        lastUpdatedDate: '2026-08-04T00:00:00.500Z',
+                        status: 'generating'
+                    }
+                ]
+            })
+        );
+        await waitFor(() => {
+            expect(readSidebarOrder()).toEqual(['story-tab-older-story', 'story-tab-recent-story']);
+        });
+    });
+
     it('moves the story to the top of the sidebar when a chapter action (re-expand) is triggered', async () => {
         const fetchMock = globalThis.fetch as any;
         const dayMs = 86_400_000;

@@ -26,6 +26,8 @@ import {
     upgradeRecordsFromIdbMirror,
     mergeServerStoryList,
     storyRecencyAt,
+    storyRecencyTime,
+    compareStoryRecency,
     saveRecordsToStorage,
     didLastSaveFail,
     didLastMirrorWriteFail,
@@ -176,6 +178,35 @@ describe('storyRecencyAt', () => {
             })
         ).toBe('2026-08-01T00:00:00.000Z');
         expect(storyRecencyAt({})).toBe('');
+    });
+
+    it('compares mixed fractional precision and timezone offsets by epoch time', () => {
+        const fractional = {
+            createdDate: '2026-08-01T00:00:00Z',
+            lastUpdatedAt: '2026-08-01T00:00:00.500Z'
+        };
+        expect(storyRecencyAt(fractional)).toBe('2026-08-01T00:00:00.500Z');
+        expect(storyRecencyTime(fractional)).toBe(Date.parse('2026-08-01T00:00:00.500Z'));
+
+        const offset = {
+            createdDate: '2026-08-01T00:00:00Z',
+            lastActionedAt: '2026-08-01T01:00:00.750+01:00'
+        };
+        expect(storyRecencyAt(offset)).toBe('2026-08-01T01:00:00.750+01:00');
+        expect(storyRecencyTime(offset)).toBe(Date.parse('2026-08-01T00:00:00.750Z'));
+    });
+
+    it('uses deterministic equal-instant ties without disturbing exact-tie stability', () => {
+        const utc = { lastActionedAt: '2026-08-01T00:00:00Z' };
+        const offset = { lastActionedAt: '2026-08-01T01:00:00+01:00' };
+        expect(storyRecencyTime(utc)).toBe(storyRecencyTime(offset));
+        expect(compareStoryRecency(utc, offset)).toBe(0);
+        expect(compareStoryRecency(offset, utc)).toBe(0);
+
+        const first = makeEntry({ storyId: 'tie-a', createdDate: '2026-08-01T00:00:00.000Z' });
+        const second = makeEntry({ storyId: 'tie-b', createdDate: '2026-08-01T00:00:00.000Z' });
+        expect(compareStoryRecency(first, second)).toBe(0);
+        expect([first, second].sort(compareStoryRecency).map((entry) => entry.storyId)).toEqual(['tie-a', 'tie-b']);
     });
 });
 

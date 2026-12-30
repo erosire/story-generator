@@ -17,6 +17,7 @@ import {
     requestStoryAbort,
     trackStoryJob
 } from './generation-job-registry';
+import { touchStoryLastUpdated } from './story-timestamp';
 
 // Freeze time so `startedAt` is an exact, assertable ISO string.
 const FROZEN_NOW = new Date('2026-08-29T12:00:00.000Z');
@@ -275,6 +276,83 @@ describe('generation-job-registry', () => {
         } finally {
             releaseStoryJob(jobId);
             fs.rmSync(databaseDir, { recursive: true, force: true });
+        }
+    });
+
+    it('rapid touches strictly increase fractional mtimes and preserve JSON', () => {
+        const databaseDir = fs.mkdtempSync(path.join(os.tmpdir(), 'story-rapid-mtime-'));
+        const plotpointPath = path.join(databaseDir, 'plotpoint.json');
+        const originalJson = JSON.stringify({ storyId: 'story-rapid', status: 'completed' }, null, 2);
+        fs.writeFileSync(plotpointPath, originalJson, 'utf-8');
+        const oldTimestamp = new Date('2026-08-29T11:00:00.000Z');
+        fs.utimesSync(plotpointPath, oldTimestamp, oldTimestamp);
+
+        try {
+            let previous = fs.statSync(plotpointPath).mtimeMs;
+            const observed: number[] = [];
+            for (let index = 0; index < 30; index++) {
+                touchStoryLastUpdated(databaseDir);
+                const current = fs.statSync(plotpointPath).mtimeMs;
+                expect(current).toBeGreaterThan(previous);
+                observed.push(current);
+                previous = current;
+                expect(fs.readFileSync(plotpointPath, 'utf-8')).toBe(originalJson);
+            }
+            expect(observed).toHaveLength(30);
+        } finally {
+            fs.rmSync(databaseDir, { recursive: true, force: true });
+        }
+    });
+
+    it('covers all six job kinds and does not touch on rejected acquisition', () => {
+        const databaseDir = fs.mkdtempSync(path.join(os.tmpdir(), 'story-all-kinds-'));
+        const plotpointPath = path.join(databaseDir, 'plotpoint.json');
+        const originalJson = JSON.stringify({ storyId: 'story-all-kinds', status: 'completed' }, null, 2);
+        fs.writeFileSync(plotpointPath, originalJson, 'utf-8');
+        const oldTimestamp = new Date('2026-08-29T11:00:00.000Z');
+        fs.utimesSync(plotpointPath, oldTimestamp, oldTimestamp);
+
+        try {
+            const kinds = ['create', 'fork', 'append', 'resume', 'expand', 'rewrite'] as const;
+            for (const kind of kinds) {
+                const before = fs.statSync(plotpointPath).mtimeMs;
+                const jobId =
+                    kind === 'expand' || kind === 'rewrite'
+                        ? trackStoryJob('story-all-kinds', kind, databaseDir)
+                        : acquireStoryJob('story-all-kinds', kind, databaseDir);
+                expect(jobId).not.toBeNull();
+                const started = fs.statSync(plotpointPath).mtimeMs;
+                expect(started).toBeGreaterThan(before);
+
+                if (kind === 'create') {
+                    expect(acquireStoryJob('story-all-kinds', 'append', databaseDir)).toBeNull();
+                    expect(fs.statSync(plotpointPath).mtimeMs).toBe(started);
+                }
+
+                releaseStoryJob(jobId!);
+                const released = fs.statSync(plotpointPath).mtimeMs;
+                expect(released).toBeGreaterThan(started);
+                expect(fs.readFileSync(plotpointPath, 'utf-8')).toBe(originalJson);
+            }
+        } finally {
+            for (const job of getActiveStoryJobs()) releaseStoryJob(job.jobId);
+            fs.rmSync(databaseDir, { recursive: true, force: true });
+        }
+    });
+
+    it('missing story directories and plotpoint files are safe no-ops', () => {
+        const root = fs.mkdtempSync(path.join(os.tmpdir(), 'story-missing-mtime-'));
+        try {
+            const missingStory = path.join(root, 'missing');
+            expect(() => touchStoryLastUpdated(missingStory)).not.toThrow();
+            expect(fs.existsSync(missingStory)).toBe(false);
+
+            const emptyStory = path.join(root, 'empty');
+            fs.mkdirSync(emptyStory, { recursive: true });
+            expect(() => touchStoryLastUpdated(emptyStory)).not.toThrow();
+            expect(fs.readdirSync(emptyStory)).toEqual([]);
+        } finally {
+            fs.rmSync(root, { recursive: true, force: true });
         }
     });
 });

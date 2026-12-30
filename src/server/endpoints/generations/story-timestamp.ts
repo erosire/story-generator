@@ -1,6 +1,11 @@
 import fs from 'node:fs';
 import path from 'node:path';
 
+// Numeric seconds preserve sub-millisecond precision when the filesystem
+// rounds timestamps. Date objects truncate to whole milliseconds and can make
+// repeated touches land on the same rounded mtime.
+const MAX_TOUCH_ATTEMPTS = 5;
+
 /**
  * Advance a story's persisted activity timestamp without rewriting plotpoint.json.
  *
@@ -18,11 +23,29 @@ export const touchStoryLastUpdated = (databaseDir: string | undefined): void => 
 
     const plotpointJsonPath = path.join(databaseDir, 'plotpoint.json');
     try {
-        const current = fs.statSync(plotpointJsonPath);
-        // Keep mtime strictly increasing even for multiple jobs in the same
-        // millisecond (or when a filesystem reports a future mtime).
-        const nextTimestamp = new Date(Math.max(Date.now(), current.mtimeMs + 1));
-        fs.utimesSync(plotpointJsonPath, nextTimestamp, nextTimestamp);
+        let stepMs = 1;
+        let previousTargetMs = Number.NEGATIVE_INFINITY;
+
+        // Verify every write. If rounding consumes the requested delta, retry
+        // with a larger, explicitly numeric-seconds target instead of looping
+        // forever or returning a touch that did not advance the mtime.
+        for (let attempt = 0; attempt < MAX_TOUCH_ATTEMPTS; attempt++) {
+            const current = fs.statSync(plotpointJsonPath);
+            const targetMs = Math.max(
+                Date.now(),
+                current.mtimeMs + stepMs,
+                previousTargetMs + stepMs
+            );
+            previousTargetMs = targetMs;
+            const targetSeconds = targetMs / 1000;
+            fs.utimesSync(plotpointJsonPath, targetSeconds, targetSeconds);
+
+            const updated = fs.statSync(plotpointJsonPath);
+            if (updated.mtimeMs > current.mtimeMs) return;
+            stepMs = Math.max(stepMs * 10, 10);
+        }
+
+        console.warn(`[story] Could not advance plotpoint mtime for '${databaseDir}' after ${MAX_TOUCH_ATTEMPTS} attempts`);
     } catch (error) {
         const code = (error as NodeJS.ErrnoException | null)?.code;
         if (code !== 'ENOENT' && code !== 'ENOTDIR') {

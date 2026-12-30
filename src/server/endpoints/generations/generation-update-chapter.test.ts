@@ -93,6 +93,7 @@ vi.mock('@runtime/data/prompts', () => ({
 import { CLIENT, EXPAND_TIMEOUT_MS } from './generation-config';
 import { generationUpdateChapter } from './generation-update-chapter';
 import { generationGetStoryData } from './generation-get-story-data';
+import { generationListStories } from './generation-list-stories';
 import { DATABASE_BASE_DIR } from './generation-config';
 // buildExpandRequest / buildAppendingFromChapters are the real (non-mocked,
 // prompt-only) helpers from story-utils — used to build exact expected
@@ -1120,15 +1121,15 @@ describe('generationUpdateChapter', () => {
             }
         };
 
-        it('advances lastUpdatedAt when re-expanding an already-finalized chapter', async () => {
+        it('advances list and GET timestamps across repeated finalized expand/rewrite requests', async () => {
             const storyId = `test-finalized-reexpand-mtime-${Date.now()}`;
             seedStory(storyId, true);
             const storyboardDir = getStoryboardDir(storyId);
             const plotpointPath = path.join(storyboardDir, 'plotpoint.json');
             const chapterPath = path.join(storyboardDir, 'chapter', 'chapter-001.json');
 
-            // Mark the existing revision finalized so this is a regeneration of
-            // a complete chapter, not the first completion counter update.
+            // Mark the existing revision finalized so these are regenerations
+            // of a complete chapter, not first completion counter updates.
             const plotpoint = JSON.parse(fs.readFileSync(plotpointPath, 'utf-8'));
             plotpoint.chapterCompleted = 1;
             fs.writeFileSync(plotpointPath, JSON.stringify(plotpoint, null, 2), 'utf-8');
@@ -1141,13 +1142,12 @@ describe('generationUpdateChapter', () => {
             fs.utimesSync(plotpointPath, oldTimestamp, oldTimestamp);
             const originalPlotpointJson = fs.readFileSync(plotpointPath, 'utf-8');
 
-            const result = await generationUpdateChapter(
+            const expandResult = await generationUpdateChapter(
                 mockContext,
                 createMockParameters(storyId, { expandChapterIndex: 0 }),
                 { root: projectRoot }
             );
-            expect(result.status).toBe(200);
-
+            expect(expandResult.status).toBe(200);
             await vi.waitFor(
                 () => {
                     expect(isStoryJobActive(storyId)).toBe(false);
@@ -1156,17 +1156,56 @@ describe('generationUpdateChapter', () => {
                 { timeout: 5000, interval: 10 }
             );
 
-            // The chapter write changes chapter JSON only; the registry's
-            // start/release touches still advance the story's public mtime.
+            const firstStat = fs.statSync(plotpointPath);
+            const firstTimestampMs = firstStat.mtimeMs;
+            expect(firstTimestampMs).toBeGreaterThan(oldTimestamp.getTime());
             expect(fs.readFileSync(plotpointPath, 'utf-8')).toBe(originalPlotpointJson);
-            const updatedTimestamp = fs.statSync(plotpointPath).mtime;
-            expect(updatedTimestamp.getTime()).toBeGreaterThan(oldTimestamp.getTime());
-            const getResult = await generationGetStoryData(
+            const firstGet = await generationGetStoryData(
                 mockContext,
                 createMockParameters(storyId),
                 { root: projectRoot }
             );
-            expect(getResult.response.meta?.lastUpdatedAt).toBe(updatedTimestamp.toISOString());
+            expect(firstGet.response.meta?.lastUpdatedAt).toBe(firstStat.mtime.toISOString());
+            const firstList = await generationListStories(
+                mockContext,
+                createMockParameters(storyId),
+                { root: projectRoot }
+            );
+            expect(firstList.response.stories.find((story: any) => story.storyId === storyId)?.lastUpdatedDate).toBe(
+                firstStat.mtime.toISOString()
+            );
+
+            const rewriteResult = await generationUpdateChapter(
+                mockContext,
+                createMockParameters(storyId, { rewriteChapter: 0, rewriteContext: 'Regenerate the finalized chapter again' }),
+                { root: projectRoot }
+            );
+            expect(rewriteResult.status).toBe(200);
+            await vi.waitFor(
+                () => {
+                    expect(isStoryJobActive(storyId)).toBe(false);
+                    expect(JSON.parse(fs.readFileSync(chapterPath, 'utf-8')).revisions).toHaveLength(3);
+                },
+                { timeout: 5000, interval: 10 }
+            );
+
+            const secondStat = fs.statSync(plotpointPath);
+            expect(secondStat.mtimeMs).toBeGreaterThan(firstTimestampMs);
+            expect(fs.readFileSync(plotpointPath, 'utf-8')).toBe(originalPlotpointJson);
+            const secondGet = await generationGetStoryData(
+                mockContext,
+                createMockParameters(storyId),
+                { root: projectRoot }
+            );
+            expect(secondGet.response.meta?.lastUpdatedAt).toBe(secondStat.mtime.toISOString());
+            const secondList = await generationListStories(
+                mockContext,
+                createMockParameters(storyId),
+                { root: projectRoot }
+            );
+            expect(secondList.response.stories.find((story: any) => story.storyId === storyId)?.lastUpdatedDate).toBe(
+                secondStat.mtime.toISOString()
+            );
         }, 30000);
 
         it('should return 400 when clientId is not a string (validation precedes story checks)', async () => {

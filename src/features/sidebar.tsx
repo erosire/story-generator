@@ -118,7 +118,7 @@ import { TextField, IconButton, ButtonBase } from '@mui/material';
 import { styled, theme } from '../styles';
 import { useStoryStore } from '../context';
 import { fetchStoryList } from '../api';
-import { mergeServerStoryList, storyRecencyAt } from '../context/store';
+import { compareStoryRecency, mergeServerStoryList } from '../context/store';
 import { Badge } from '../components';
 
 // How often to auto-refresh the story list from the server when the dashboard
@@ -554,7 +554,7 @@ export const StorySidebar: React.FC = React.memo(() => {
     // records arrays here are small (tens of entries), so no memoization is
     // needed.
     const visibleRecords = [...records]
-        .sort((a, b) => storyRecencyAt(b).localeCompare(storyRecencyAt(a)))
+        .sort((a, b) => compareStoryRecency(b, a))
         .filter((entry) => {
             // Empty query (or whitespace-only input) shows everything.
             if (!searchQuery) return true;
@@ -705,11 +705,12 @@ export const StorySidebar: React.FC = React.memo(() => {
                     No stories match “{search.trim()}”.
                 </SearchEmptyMessage>
             )}
-            {/* Sort so the most recently active story is on top. storyRecencyAt
-                chooses the latest of the local action timestamp (bumped only
+            {/* Sort so the most recently active story is on top. The shared
+                recency comparator chooses the latest of the local action timestamp (bumped only
                 by explicit user actions via touchStory), the server's plotpoint
-                mtime, and createdDate. ISO 8601 strings sort correctly as
-                strings in descending order. Background work therefore moves a
+                mtime, and createdDate. Parsed epoch times provide the
+                chronological ordering; equal instants retain stable input order.
+                Background work therefore moves a
                 story up when its server update lands, while selection remains
                 read-only. The SEARCH filter is applied AFTER the sort so the
                 visible subset keeps the exact same ordering (sort-then-filter
