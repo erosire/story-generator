@@ -63,30 +63,27 @@ const sheet = `
 .sg-input:focus { outline: none; border-color: ${theme.accent}; background-color: ${theme.surface3}; }
 .sg-input:disabled { opacity: 0.55; cursor: not-allowed; }
 
-/* Header client dropdown — themed entirely via class hooks so the hover/focus
-   states actually apply. (The dropdown's Emotion class deliberately carries
-   NO color/background/border — conflicting properties would fight these
-   .sg-select rules at equal specificity.) The control uses an OPAQUE dark
-   surface + light text: some browsers/webviews ignore the color-scheme hint,
-   and a translucent background then composites over the UA's white control
-   base -> white control with unreadable text. Opaque colors are immune to
-    that. colorScheme:"dark" remains INLINE on the element (features/header.tsx
-    ClientSelect) for the UA-drawn options popup.
-   NOTE: these rules sit AFTER .sg-input:focus above so, at equal specificity,
-   the opaque focus treatment here wins for the select. */
+/* Header client dropdown — plain inline text with no boxed control frame.
+   The native select still opens its options popup on click. colorScheme:"dark"
+   remains INLINE on the element (features/header.tsx ClientSelect) for the
+   UA-drawn popup. */
 .sg-select {
+    appearance: none;
+    padding: 0;
     color: ${theme.text};
-    background-color: ${theme.surfaceDialog};
-    border: 1px solid ${theme.border};
+    background-color: transparent;
+    border: 0;
 }
 .sg-select:hover {
-    background-color: ${theme.surfaceDialogHover};
-    border-color: ${theme.borderStrong};
+    color: ${theme.accent};
+    background-color: transparent;
+    border-color: transparent;
 }
 .sg-select:focus {
-    background-color: ${theme.surfaceDialogHover};
-    border-color: ${theme.accent};
-    box-shadow: 0 0 0 2px ${theme.accentRing};
+    color: ${theme.accent};
+    background-color: transparent;
+    border-color: transparent;
+    box-shadow: none;
 }
 /* Options popup entries — explicit dark surface + light text. Chromium draws
    the popup per the select's color-scheme (inline "dark"), but Firefox and

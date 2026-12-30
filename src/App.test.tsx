@@ -183,29 +183,23 @@ describe('StoryGeneratorApp', () => {
         const clientSelect = screen.getByTestId('client-select') as HTMLSelectElement;
         expect(clientSelect).toBeDefined();
         expect(clientSelect.value).toBe('local/basalt');
-        // Theming contract: the native select opts into the dark color scheme
-        // (inline, so the UA paints the control + popup dark instead of the
-        // default grey-on-white) and carries the sg-select/sg-input class
-        // hooks. All COLORS for the dropdown (opaque dark surface + light
-        // text + hover/focus states + the <option> popup entries) live in the
-        // `.sg-select` class rules injected by styles/global.ts — inline style
-        // would outrank every class rule and kill the hover/focus states.
+        // The native select opts into the dark color scheme (inline, so the UA
+        // paints the options popup dark) and carries the plain-text sg-select
+        // class hook.
         expect(clientSelect.className).toContain('sg-select');
-        expect(clientSelect.className).toContain('sg-input');
+        expect(clientSelect.className).not.toContain('sg-input');
         expect(clientSelect.style.colorScheme).toBe('dark');
-        // The dropdown styling rules must be present in the injected global
-        // stylesheet, with an OPAQUE dark surface (never translucent — a
-        // translucent background composites over the browser's light UA
-        // control base when color-scheme is ignored → white-on-grey bug).
         injectGlobalStyles();
         const sheet = document.querySelector('style[data-sg-styles]')?.textContent ?? '';
-        // Base rule: opaque dialog surface + light text (theme.ts tokens:
-        // surfaceDialog #141c36, text #f0f3ff).
+        // Closed control: no arrow or boxed input frame, just inline text.
         expect(sheet).toContain('.sg-select {');
-        expect(sheet).toMatch(/\.sg-select\s*{[^}]*background-color:\s*#141c36/);
+        expect(sheet).toMatch(/\.sg-select\s*{[^}]*appearance:\s*none/);
+        expect(sheet).toMatch(/\.sg-select\s*{[^}]*padding:\s*0/);
+        expect(sheet).toMatch(/\.sg-select\s*{[^}]*background-color:\s*transparent/);
+        expect(sheet).toMatch(/\.sg-select\s*{[^}]*border:\s*0/);
         expect(sheet).toMatch(/\.sg-select\s*{[^}]*color:\s*#f0f3ff/);
-        // Option popup entries: same opaque dark surface + light text (Firefox
-        // and embedded webviews paint the popup from the <option> elements).
+        // Option popup entries retain an opaque dark surface + light text
+        // (Firefox and embedded webviews paint the popup from <option> elements).
         expect(sheet).toMatch(/\.sg-select option\s*{[^}]*background-color:\s*#141c36/);
         expect(sheet).toMatch(/\.sg-select option\s*{[^}]*color:\s*#f0f3ff/);
     });

@@ -22,14 +22,10 @@
 // sent as `clientId` with every payload — never stored by the server with the
 // story. Deliberately a NATIVE <select> (not an MUI Select): the tests drive
 // it as a plain select (fireEvent.change + option children) and the UA-drawn
-// options popup is dark-themed via the inline colorScheme. The sg-select/
-// sg-input class hooks add the flat hover/focus treatments. ALL colors for the
-// dropdown live in the `.sg-select` class rules in styles/global.ts — the
-// styled() Emotion class must not carry background/color/border or it would
-// fight the .sg-select hover/focus rules at equal specificity. A translucent
-// background would also composite over the browser's light UA control base
-// (white-control bug). App.test.tsx:193-195 asserts the class hooks + inline
-// colorScheme.
+// options popup is dark-themed via the inline colorScheme. The sg-select class
+// hook renders the closed control as plain inline text and themes the options
+// popup. ALL colors for the dropdown live in `.sg-select` class rules in
+// styles/global.ts. App.test.tsx asserts the class hook + inline colorScheme.
 
 import React from 'react';
 // Material UI icon button + hamburger glyph — the sidebar toggle.
@@ -83,24 +79,18 @@ const HeaderTitle = styled('span', {
 });
 
 // Top-right LLM client dropdown. `marginLeft: 'auto'` pushes it to the right
-// edge of the flex header row (toggle + title sit on the left).
-// NOTE: colors live in the .sg-select class rules (styles/global.ts), NOT
-// here — the Emotion class must not carry background/color/border or it
-// would fight the .sg-select hover/focus hooks at equal specificity. The
-// dark `colorScheme` stays an INLINE style (see the render call): the
-// UA-drawn options popup reads it from the element, and the test contract
-// (App.test.tsx:195) asserts the inline value.
+// edge of the flex header row (toggle + title sit on the left). The sg-select
+// rules remove the boxed control treatment, leaving plain inline text; clicking
+// the native select still opens its options popup.
+// The dark `colorScheme` stays an INLINE style (see the render call): the
+// UA-drawn options popup reads it from the element.
 const ClientSelect = styled('select', {
     marginLeft: 'auto',
-    height: 34,
-    padding: '0 10px',
     fontFamily: theme.fontSans,
     fontSize: theme.fontSize.md,
     fontWeight: 500,
-    borderRadius: theme.radiusMd,
     cursor: 'pointer',
-    outline: 'none',
-    transition: `background-color ${theme.transition}, border-color ${theme.transition}, box-shadow ${theme.transition}`
+    outline: 'none'
 });
 
 // Inner header controls that access the store (must be inside the provider).
@@ -287,16 +277,16 @@ export const HeaderControls: React.FC<{
                 {selected?.storyName || selected?.title || 'Story Generator'}
             </HeaderTitle>
 
-            {/* Top-right client dropdown — colors from .sg-select (global.ts);
-                the dark colorScheme stays INLINE for the UA-drawn control +
-                options popup (test contract: App.test.tsx:195). */}
+            {/* Top-right client dropdown — plain inline text from .sg-select
+                (global.ts); the dark colorScheme stays INLINE for the UA-drawn
+                options popup. */}
             <ClientSelect
                 value={store.config.clientId}
                 onChange={(e) => handleClientChange(e.target.value)}
                 data-testid="client-select"
                 aria-label="LLM client"
                 title="LLM client used for generation"
-                className="sg-input sg-select"
+                className="sg-select"
                 style={{ colorScheme: 'dark' }}
             >
                 {clientOptions.map((option) => (
