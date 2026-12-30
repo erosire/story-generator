@@ -918,6 +918,7 @@ export const expandChapter = async (
 export const buildExpandRequest = (chapterNumber: string, chapterTitle: string): string => {
     return [
         '> As the world best-selling novel author, you must do the followings:',
+        `- The chapter must be at least ${TARGET_WORD_COUNT_PROMPT} words!`,
         `- Expand the chapter "${chapterNumber}: ${chapterTitle}", using the plotpoints provided for the chapter.`,
         '- You must follow each of the plotpoint provided beat for beat while filling in the blanks.',
         '- Make sure every event in the expanded chapter are written in highly graphical explicit details!',
@@ -925,7 +926,7 @@ export const buildExpandRequest = (chapterNumber: string, chapterTitle: string):
         '- Do not output a wall of text! Must use short and long paragraphs, putting emphasis on dialogues and descriptions',
         '- Must be written in active tone of voice. Dialogue-driven story.',
         '- Always show the story, do not tell it! Every action described in full sensory-rich details, including sounds.',
-        `- The chapter must be a minimum of ${TARGET_WORD_COUNT_PROMPT} words!`,
+        `- The chapter must be at least ${TARGET_WORD_COUNT_PROMPT} words!`,
         '- The chapter must starts from the first plotpoint provided',
         '- The chapter must NOT contains plotpoints from different chapters',
         '- Do not include events that had not happened yet in the chapter',
