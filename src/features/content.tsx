@@ -452,22 +452,12 @@ const RevisionSelect = styled('select', {
     outline: 'none'
 });
 
-// Keep the active expansion model visible outside the native dropdown. The
-// picker column lets the model sit below the select without displacing the
-// chapter actions; legacy revisions simply omit this label.
 const RevisionPicker = styled('div', {
     display: 'flex',
     flexDirection: 'column',
     alignItems: 'flex-start',
     gap: 4,
     minWidth: 0
-});
-
-const RevisionModelLabel = styled('span', {
-    color: theme.textFaint,
-    fontSize: theme.fontSize.xs,
-    lineHeight: 1.4,
-    overflowWrap: 'anywhere'
 });
 
 // Right-aligned per-chapter action group (re-expand / fork).
@@ -487,7 +477,7 @@ const ChapterStickyBar: React.FC<{
     dropdownActions?: React.ReactNode;
     testId: string;
 }> = ({ expanded, revisions, activeIndex, onSelect, actions, dropdownActions, testId }) => {
-    // Format an option label: "W words · Ts · Model: id" (time/model omitted
+    // Format an option label: "W words · Ts · id" (time/model omitted
     // when unavailable). No "Revision N" prefix — the dropdown itself
     // communicates "pick a revision". Each revision carries its own model so
     // switching revisions also switches the visible expansion provenance.
@@ -501,18 +491,16 @@ const ChapterStickyBar: React.FC<{
             );
         }
         if (rev.model) {
-            parts.push(`Model: ${rev.model}`);
+            parts.push(rev.model);
         }
         return parts.join(' · ');
     };
-    const activeRevision = revisions[activeIndex];
 
     return (
         <ChapterStickyBarFrame data-testid={`${testId}-bar`}>
             <ChapterStickyBarRow>
                 {/* Left: revision dropdown (only when the chapter is expanded
-                    and has revisions). The active model remains visible even
-                    when the dropdown is closed; switching updates this label. */}
+                    and has revisions). */}
                 {expanded && revisions.length > 0 && (
                     <RevisionPicker>
                         <RevisionSelect
@@ -527,11 +515,6 @@ const ChapterStickyBar: React.FC<{
                                 </option>
                             ))}
                         </RevisionSelect>
-                        {activeRevision?.model && (
-                            <RevisionModelLabel data-testid={`${testId}-active-model`}>
-                                Expansion model: {activeRevision.model}
-                            </RevisionModelLabel>
-                        )}
                     </RevisionPicker>
                 )}
                 {/* Dropdown actions: sits right next to the dropdown (rewrite +
