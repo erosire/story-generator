@@ -87,7 +87,7 @@ export const EXPAND_TIMEOUT_MS = 15 * 60 * 1000; // 15 minutes
 export const MIN_WORDS_PER_CHAPTER = 4000;
 
 /** Target word count stated in the expansion prompt to the LLM. */
-export const TARGET_WORD_COUNT_PROMPT = 6000;
+export const TARGET_WORD_COUNT_PROMPT = 8000;
 
 /** Minimum plotpoints per chapter requested in the plot outline prompt. */
 export const MIN_PLOTPOINTS_PER_CHAPTER = 10;
@@ -349,7 +349,9 @@ export const CLIENTS: Record<string, SimpleClient> = {
  */
 const populateClients = async (): Promise<void> => {
     try {
-        const response = await fetch(`http://localhost:${LOCAL_AREA_NETWORK_PROVIDER_PORT}/providers/private/v1/models`);
+        const response = await fetch(
+            `http://localhost:${LOCAL_AREA_NETWORK_PROVIDER_PORT}/providers/private/v1/models`
+        );
         if (!response.ok) return;
         const payload = (await response.json()) as { data?: unknown };
         const rows: unknown[] = Array.isArray(payload?.data) ? payload.data : [];

@@ -62,9 +62,8 @@ type StoredChapterRevision = {
 
 // Legacy revisions predate timing metadata and are finalized when the field is
 // absent. Only an explicit zero denotes an in-flight streaming placeholder.
-export const isChapterRevisionFinalized = (
-    revision: { generationTimeMs?: number } | null | undefined
-): boolean => revision != null && (revision.generationTimeMs === undefined || revision.generationTimeMs > 0);
+export const isChapterRevisionFinalized = (revision: { generationTimeMs?: number } | null | undefined): boolean =>
+    revision != null && (revision.generationTimeMs === undefined || revision.generationTimeMs > 0);
 
 // Track every active operation, not only the latest one. Numeric ownership is
 // remapped whenever a revision is spliced so concurrent operations cannot
@@ -116,11 +115,7 @@ const orderedExpansionOperations = (chapterJsonPath: string, operation: Expansio
  * identity based, so this works even when concurrent operations use the same
  * model id. Deleted placeholders lose ownership; later indices shift left.
  */
-export const remapExpansionOperations = (
-    chapterJsonPath: string,
-    removedIndex: number,
-    removedCount = 1
-): void => {
+export const remapExpansionOperations = (chapterJsonPath: string, removedIndex: number, removedCount = 1): void => {
     if (removedCount <= 0) return;
     const operations = activeExpansionOperations.get(chapterJsonPath);
     if (!operations) return;
@@ -132,9 +127,7 @@ export const remapExpansionOperations = (
             if (index >= removedIndex && index < removedEnd) continue;
             operation.streamingRevisionIndexes.add(index >= removedEnd ? index - removedCount : index);
         }
-        const previousSnapshots = operation.placeholderSnapshots
-            ? [...operation.placeholderSnapshots.entries()]
-            : [];
+        const previousSnapshots = operation.placeholderSnapshots ? [...operation.placeholderSnapshots.entries()] : [];
         operation.placeholderSnapshots?.clear();
         for (const [index, snapshot] of previousSnapshots) {
             if (index >= removedIndex && index < removedEnd) continue;
@@ -148,9 +141,7 @@ const normalizeLegacyRevision = (entry: any): StoredChapterRevision => ({
     wordCount: typeof entry?.wordCount === 'number' ? entry.wordCount : 0,
     // Preserve missing timing instead of collapsing it into the streaming
     // sentinel. GET still renders the legacy display default of zero.
-    ...(typeof entry?.generationTimeMs === 'number'
-        ? { generationTimeMs: entry.generationTimeMs }
-        : {}),
+    ...(typeof entry?.generationTimeMs === 'number' ? { generationTimeMs: entry.generationTimeMs } : {}),
     ...(typeof entry?.model === 'string' ? { model: entry.model } : {})
 });
 
@@ -163,9 +154,7 @@ const sameRevision = (left: StoredChapterRevision, right: StoredChapterRevision)
 const snapshotRevision = (revision: StoredChapterRevision): StoredChapterRevision => ({
     content: revision.content,
     wordCount: revision.wordCount,
-    ...(typeof revision.generationTimeMs === 'number'
-        ? { generationTimeMs: revision.generationTimeMs }
-        : {}),
+    ...(typeof revision.generationTimeMs === 'number' ? { generationTimeMs: revision.generationTimeMs } : {}),
     ...(typeof revision.model === 'string' ? { model: revision.model } : {})
 });
 
@@ -224,12 +213,9 @@ const reconcileOwnedPlaceholders = (
 
         const matchingIndices = revisions
             .map((candidate, candidateIndex) => ({ candidate, candidateIndex }))
-            .filter(
-                ({ candidate }) => candidate.generationTimeMs === 0 && sameRevision(candidate, snapshot)
-            )
+            .filter(({ candidate }) => candidate.generationTimeMs === 0 && sameRevision(candidate, snapshot))
             .map(({ candidateIndex }) => candidateIndex);
-        const currentMatches =
-            revision?.generationTimeMs === 0 && sameRevision(revision, snapshot);
+        const currentMatches = revision?.generationTimeMs === 0 && sameRevision(revision, snapshot);
         const snapshotOperations = operations.filter(
             (candidate) => candidate === operation || operationOwnsSnapshot(candidate, snapshot, revisions)
         );
@@ -269,10 +255,7 @@ const reconcileOwnedPlaceholders = (
                         const candidateSnapshot = candidate.placeholderSnapshots?.get(candidateIndex);
                         if (candidateSnapshot) return sameRevision(candidateSnapshot, snapshot);
                         const candidateRevision = revisions[candidateIndex];
-                        return (
-                            candidateRevision?.generationTimeMs === 0 &&
-                            sameRevision(candidateRevision, snapshot)
-                        );
+                        return candidateRevision?.generationTimeMs === 0 && sameRevision(candidateRevision, snapshot);
                     })
                 );
                 const flattenedIndexes = ownedIndexes.flat();
@@ -351,9 +334,7 @@ export const migrateChapterRevisions = (payload: Record<string, any>): StoredCha
         append({
             content: legacyResult.content,
             wordCount: typeof payload.expansion?.wordCount === 'number' ? payload.expansion.wordCount : 0,
-            ...(typeof payload.generationTimeMs === 'number'
-                ? { generationTimeMs: payload.generationTimeMs }
-                : {}),
+            ...(typeof payload.generationTimeMs === 'number' ? { generationTimeMs: payload.generationTimeMs } : {}),
             ...(typeof payload.result?.model === 'string'
                 ? { model: payload.result.model }
                 : typeof payload.expansion?.model === 'string'
@@ -531,14 +512,12 @@ const rollbackFailedChapterExpansion = (
 
         // Restore the markdown from the latest surviving finalized revision;
         // copied streaming partials must not become the restored mirror.
-        const latest = [...revisions]
-            .reverse()
-            .find(
-                (revision) =>
-                    // Legacy finalized entries may have no timing; explicit
-                    // zero streaming placeholders never restore the mirror.
-                    isChapterRevisionFinalized(revision) && revision.content.length > 0
-            );
+        const latest = [...revisions].reverse().find(
+            (revision) =>
+                // Legacy finalized entries may have no timing; explicit
+                // zero streaming placeholders never restore the mirror.
+                isChapterRevisionFinalized(revision) && revision.content.length > 0
+        );
         if (latest) {
             const restoreTitle =
                 typeof chapterJson.title === 'string' && chapterJson.title.length > 0
@@ -945,7 +924,7 @@ export const buildExpandRequest = (chapterNumber: string, chapterTitle: string):
         '- Describe everything in a slow-paced vivid imagery. Expand on every single detail without skipping or glossing over.',
         '- Do not output a wall of text! Must use short and long paragraphs, putting emphasis on dialogues and descriptions',
         '- Must be written in active tone of voice. Dialogue-driven story.',
-        '- Always show the story, do not tell it! Every action described in full sensory details, including sounds.',
+        '- Always show the story, do not tell it! Every action described in full sensory-rich details, including sounds.',
         `- The chapter must be a minimum of ${TARGET_WORD_COUNT_PROMPT} words!`,
         '- The chapter must starts from the first plotpoint provided',
         '- The chapter must NOT contains plotpoints from different chapters',
