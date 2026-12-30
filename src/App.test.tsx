@@ -2022,7 +2022,7 @@ describe('StoryGeneratorApp', () => {
     });
 
     // ── Generation model provenance ─────────────────────────────────────
-    it('shows the plotpoint model and switches the model in each revision option', async () => {
+    it('shows the plotpoint model only with plotpoints and switches the model in each revision option', async () => {
         const chapters = [
             {
                 chapterNumber: '1',
@@ -2076,25 +2076,31 @@ describe('StoryGeneratorApp', () => {
         });
 
         // Plotpoint generation and expansion are independent provenance values.
+        // The model stays hidden while its plotpoints are collapsed.
+        expect(screen.queryByTestId('chapter-0-plotpoints-model')).toBeNull();
+        expect(screen.queryByTestId('chapter-0-plotpoints-body')).toBeNull();
+        fireEvent.click(screen.getByTestId('chapter-0-plotpoints-toggle'));
+        expect(screen.getByTestId('chapter-0-plotpoints-toggle').getAttribute('aria-expanded')).toBe('true');
         const plotpointModel = screen.getByTestId('chapter-0-plotpoints-model');
         expect(plotpointModel.textContent).toBe('Plotpoint model: local/basalt');
         expect(screen.getByTestId('chapter-0-plotpoints').contains(plotpointModel)).toBe(true);
-        fireEvent.click(screen.getByTestId('chapter-0-plotpoints-toggle'));
-        expect(screen.getByTestId('chapter-0-plotpoints-toggle').getAttribute('aria-expanded')).toBe('true');
         expect(screen.getByTestId('chapter-0-plotpoints-body').querySelector('ul')?.textContent).toBe('plot oneplot two');
+        fireEvent.click(screen.getByTestId('chapter-0-plotpoints-toggle'));
+        expect(screen.queryByTestId('chapter-0-plotpoints-model')).toBeNull();
+        expect(screen.queryByTestId('chapter-0-plotpoints-body')).toBeNull();
 
         const select = screen.getByTestId('chapter-0-revisions-select') as HTMLSelectElement;
         expect(select.value).toBe('1');
         expect(Array.from(select.options).map((option) => option.textContent)).toEqual([
-            '5 words · 1.0s · sail/glm5',
-            '7 words · 2.0s · vultr/glm-5.3'
+            '5|1.0s|sail/glm5',
+            '7|2.0s|vultr/glm-5.3'
         ]);
-        expect(select.options[Number(select.value)].textContent).toBe('7 words · 2.0s · vultr/glm-5.3');
+        expect(select.options[Number(select.value)].textContent).toBe('7|2.0s|vultr/glm-5.3');
         expect(screen.queryByText(/Expansion model:/)).toBeNull();
 
         fireEvent.change(select, { target: { value: '0' } });
         expect(select.value).toBe('0');
-        expect(select.options[Number(select.value)].textContent).toBe('5 words · 1.0s · sail/glm5');
+        expect(select.options[Number(select.value)].textContent).toBe('5|1.0s|sail/glm5');
     });
 
     it('renders legacy chapters and revisions without model labels or undefined text', async () => {
@@ -2148,11 +2154,11 @@ describe('StoryGeneratorApp', () => {
         expect(screen.queryByTestId('chapter-0-plotpoints-model')).toBeNull();
         expect(screen.queryByText(/Expansion model:/)).toBeNull();
         const select = screen.getByTestId('chapter-0-revisions-select') as HTMLSelectElement;
-        expect(select.options[0].textContent).toBe('5 words · 1.0s');
+        expect(select.options[0].textContent).toBe('5|1.0s');
         expect(screen.getByTestId('chapter-0-content').textContent).not.toContain('undefined');
     });
 
-    it('shows plotpoint provenance for empty plotpoints and omits legacy empty wrappers', async () => {
+    it('omits plotpoint provenance wrappers when plotpoints are empty', async () => {
         const chapters = [
             {
                 chapterNumber: '1',
@@ -2217,17 +2223,13 @@ describe('StoryGeneratorApp', () => {
         fireEvent.click(screen.getByTestId('chapter-0-toggle'));
 
         await waitFor(() => {
-            expect(screen.getByTestId('chapter-0-plotpoints-model').textContent).toBe(
-                'Plotpoint model: local/basalt'
-            );
+            expect(screen.getByTestId('chapter-0-content')).toBeDefined();
         });
-        expect(screen.getByTestId('chapter-0-plotpoints').contains(screen.getByTestId('chapter-0-plotpoints-model'))).toBe(
-            true
-        );
-        // Model-only failed entries do not get an empty toggle or empty list.
+        // Neither model-only nor legacy empty chapters render plotpoint UI.
+        expect(screen.queryByTestId('chapter-0-plotpoints')).toBeNull();
+        expect(screen.queryByTestId('chapter-0-plotpoints-model')).toBeNull();
         expect(screen.queryByTestId('chapter-0-plotpoints-toggle')).toBeNull();
         expect(screen.queryByTestId('chapter-0-plotpoints-body')).toBeNull();
-        // A legacy empty chapter without a model remains completely omitted.
         expect(screen.queryByTestId('chapter-1-plotpoints')).toBeNull();
         expect(screen.queryByTestId('chapter-1-plotpoints-model')).toBeNull();
         expect(screen.getByTestId('chapter-0-content').textContent).not.toContain('undefined');
@@ -2901,7 +2903,7 @@ describe('StoryGeneratorApp', () => {
         await waitFor(() => {
             const select = screen.getByTestId('chapter-1-revisions-select') as HTMLSelectElement;
             expect(select.options.length).toBe(1);
-            expect(select.options[0].textContent).toBe('6 words · 0.9s');
+            expect(select.options[0].textContent).toBe('6|0.9s');
             expect(select.value).toBe('0');
         });
         expect(screen.queryByTestId('chapter-1-pending')).toBeNull();

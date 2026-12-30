@@ -298,7 +298,7 @@ const PlotpointsWrapper: React.FC<{
     defaultOpen: boolean;
     testId: string;
     // Plotpoint generation model recorded by the server. Optional for legacy
-    // chapters; absence hides the provenance label rather than showing a fallback.
+    // chapters; shown only while the plotpoints list is open.
     model?: string;
     // Provided only when the chapter can be removed; renders the danger
     // "Delete Chapter" control under the plotpoints list while open.
@@ -308,20 +308,9 @@ const PlotpointsWrapper: React.FC<{
 }> = ({ plotpoints, defaultOpen, testId, model, onDeleteChapter, deleteDisabled }) => {
     const [open, setOpen] = React.useState(defaultOpen);
 
-    // Failed/progressive plotline entries can have a recorded model with an
-    // empty plotpoints array. Keep that provenance visible without inventing
-    // an empty toggle, list, or delete control. Legacy empty chapters without
-    // a model remain completely omitted by the caller.
-    if (plotpoints.length === 0) {
-        if (!model) return null;
-        return (
-            <PlotpointsColumn data-testid={testId}>
-                <PlotpointModelLabel data-testid={`${testId}-model`}>
-                    Plotpoint model: {model}
-                </PlotpointModelLabel>
-            </PlotpointsColumn>
-        );
-    }
+    // There are no plotpoints to show for failed/progressive entries with an
+    // empty array, so their recorded model stays hidden as well.
+    if (plotpoints.length === 0) return null;
 
     return (
         <PlotpointsColumn data-testid={testId}>
@@ -339,9 +328,8 @@ const PlotpointsWrapper: React.FC<{
                 {open ? 'Hide' : 'Show'} Plot Points
                 <PlotpointsCount>({plotpoints.length})</PlotpointsCount>
             </Button>
-            {/* Keep the plotpoint model visible even while the bullet list is
-                collapsed; this is separate from the expansion model below. */}
-            {model && (
+            {/* Plotpoint provenance is visible only with its plotpoints. */}
+            {open && model && (
                 <PlotpointModelLabel data-testid={`${testId}-model`}>
                     Plotpoint model: {model}
                 </PlotpointModelLabel>
@@ -477,12 +465,12 @@ const ChapterStickyBar: React.FC<{
     dropdownActions?: React.ReactNode;
     testId: string;
 }> = ({ expanded, revisions, activeIndex, onSelect, actions, dropdownActions, testId }) => {
-    // Format an option label: "W words · Ts · id" (time/model omitted
-    // when unavailable). No "Revision N" prefix — the dropdown itself
-    // communicates "pick a revision". Each revision carries its own model so
-    // switching revisions also switches the visible expansion provenance.
+    // Format an option label: "W|Ts|id" (time/model omitted when unavailable).
+    // No "Revision N" prefix — the dropdown itself communicates "pick a
+    // revision". Each revision carries its own model so switching revisions
+    // also switches the visible expansion provenance.
     const formatOption = (rev: { wordCount: number; generationTimeMs: number; model?: string }) => {
-        const parts = [`${rev.wordCount} words`];
+        const parts = [`${rev.wordCount}`];
         if (rev.generationTimeMs > 0) {
             parts.push(
                 rev.generationTimeMs >= 60000
@@ -493,7 +481,7 @@ const ChapterStickyBar: React.FC<{
         if (rev.model) {
             parts.push(rev.model);
         }
-        return parts.join(' · ');
+        return parts.join('|');
     };
 
     return (
@@ -1849,7 +1837,7 @@ export const StoryContent: React.FC = React.memo(() => {
                                 The revealed plotpoints area carries the delete-chapter
                                 control (deleteDisabled only while this chapter's own
                                 removal PATCH is in flight). */}
-                            {(ch.plotpoints?.length ?? 0) > 0 || ch.model ? (
+                            {(ch.plotpoints?.length ?? 0) > 0 ? (
                                 <PlotpointsWrapper
                                     plotpoints={ch.plotpoints ?? []}
                                     defaultOpen={!ch.expanded}
