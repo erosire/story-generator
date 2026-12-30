@@ -1120,6 +1120,55 @@ describe('generationUpdateChapter', () => {
             }
         };
 
+        it('advances lastUpdatedAt when re-expanding an already-finalized chapter', async () => {
+            const storyId = `test-finalized-reexpand-mtime-${Date.now()}`;
+            seedStory(storyId, true);
+            const storyboardDir = getStoryboardDir(storyId);
+            const plotpointPath = path.join(storyboardDir, 'plotpoint.json');
+            const chapterPath = path.join(storyboardDir, 'chapter', 'chapter-001.json');
+
+            // Mark the existing revision finalized so this is a regeneration of
+            // a complete chapter, not the first completion counter update.
+            const plotpoint = JSON.parse(fs.readFileSync(plotpointPath, 'utf-8'));
+            plotpoint.chapterCompleted = 1;
+            fs.writeFileSync(plotpointPath, JSON.stringify(plotpoint, null, 2), 'utf-8');
+            const chapterPayload = JSON.parse(fs.readFileSync(chapterPath, 'utf-8'));
+            chapterPayload.revisions = [
+                { content: 'Already finalized body', wordCount: 3, generationTimeMs: 100 }
+            ];
+            fs.writeFileSync(chapterPath, JSON.stringify(chapterPayload, null, 2), 'utf-8');
+            const oldTimestamp = new Date('2026-07-01T09:00:00.000Z');
+            fs.utimesSync(plotpointPath, oldTimestamp, oldTimestamp);
+            const originalPlotpointJson = fs.readFileSync(plotpointPath, 'utf-8');
+
+            const result = await generationUpdateChapter(
+                mockContext,
+                createMockParameters(storyId, { expandChapterIndex: 0 }),
+                { root: projectRoot }
+            );
+            expect(result.status).toBe(200);
+
+            await vi.waitFor(
+                () => {
+                    expect(isStoryJobActive(storyId)).toBe(false);
+                    expect(JSON.parse(fs.readFileSync(chapterPath, 'utf-8')).revisions).toHaveLength(2);
+                },
+                { timeout: 5000, interval: 10 }
+            );
+
+            // The chapter write changes chapter JSON only; the registry's
+            // start/release touches still advance the story's public mtime.
+            expect(fs.readFileSync(plotpointPath, 'utf-8')).toBe(originalPlotpointJson);
+            const updatedTimestamp = fs.statSync(plotpointPath).mtime;
+            expect(updatedTimestamp.getTime()).toBeGreaterThan(oldTimestamp.getTime());
+            const getResult = await generationGetStoryData(
+                mockContext,
+                createMockParameters(storyId),
+                { root: projectRoot }
+            );
+            expect(getResult.response.meta?.lastUpdatedAt).toBe(updatedTimestamp.toISOString());
+        }, 30000);
+
         it('should return 400 when clientId is not a string (validation precedes story checks)', async () => {
             // No story fixture needed: parseClientId runs right after the
             // storyId check, before story-existence validation.
@@ -1607,6 +1656,27 @@ describe('generationUpdateChapter', () => {
                 fs.readFileSync(path.join(getStoryboardDir(storyId), 'plotpoint.json'), 'utf-8')
             );
             expect(plotpoint.chapterCompleted).toBe(1);
+        });
+
+        it('advances plotpoint mtime when revision deletion does not rewrite plotpoint JSON', async () => {
+            const storyId = `test-delete-mtime-${Date.now()}`;
+            seedExpandedChapter(storyId, 1, TWO_REVISIONS);
+            const plotpointPath = path.join(getStoryboardDir(storyId), 'plotpoint.json');
+            const oldTimestamp = new Date('2026-07-01T09:00:00.000Z');
+            fs.utimesSync(plotpointPath, oldTimestamp, oldTimestamp);
+            const originalPlotpointJson = fs.readFileSync(plotpointPath, 'utf-8');
+
+            const result = await generationUpdateChapter(
+                mockContext,
+                createMockParameters(storyId, { deleteChapterIndex: 0, deleteChapterRevisionIndex: 0 }),
+                { root: projectRoot }
+            );
+
+            expect(result.status).toBe(200);
+            // Two revisions remain complete after deleting one, so the counter
+            // path does not write plotpoint.json; the explicit touch must.
+            expect(fs.readFileSync(plotpointPath, 'utf-8')).toBe(originalPlotpointJson);
+            expect(fs.statSync(plotpointPath).mtime.getTime()).toBeGreaterThan(oldTimestamp.getTime());
         });
 
         it('should default to deleting the latest revision when deleteChapterRevisionIndex is absent', async () => {

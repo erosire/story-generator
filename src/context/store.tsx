@@ -37,6 +37,34 @@ import { LOCAL_AREA_NETWORK_STORYBOARD_PORT, resolveStoryboardApiHostName } from
 import { deleteStory as deleteStoryApi, type ActiveJob, type StoryMeta } from '../api';
 import { storyCacheGet, storyCacheSet, storyCacheFingerprint } from './storyCache';
 
+type StoryRecencyFields = {
+    createdDate?: string;
+    lastActionedAt?: string;
+    lastUpdatedAt?: string;
+};
+
+/**
+ * Return the newest usable story activity timestamp for every recency consumer.
+ * Local actions, server-side plotpoint updates, and creation all participate;
+ * missing or invalid values are ignored and the existing empty-string fallback
+ * is retained when no timestamp is available. ISO timestamps are compared
+ * lexicographically, matching the sidebar's previous createdDate fallback.
+ */
+export const storyRecencyAt = (entry: StoryRecencyFields): string =>
+    [entry.lastActionedAt, entry.lastUpdatedAt, entry.createdDate]
+        .filter(
+            (timestamp): timestamp is string =>
+                typeof timestamp === 'string' && timestamp.length > 0 && !Number.isNaN(Date.parse(timestamp))
+        )
+        .sort((a, b) => b.localeCompare(a))[0] ?? '';
+
+// Numeric form keeps cache eviction and IndexedDB recovery on exactly the same
+// recency key as the sidebar while treating malformed/missing dates as oldest.
+const storyRecencyTime = (entry: StoryRecencyFields): number => {
+    const parsed = Date.parse(storyRecencyAt(entry));
+    return Number.isNaN(parsed) ? 0 : parsed;
+};
+
 // ── localStorage helpers ──────────────────────────────────────────────
 const STORAGE_KEY_STORY = 'storyGenerator:lastStoryId';
 const STORAGE_KEY_EXPANDED_PREFIX = 'storyGenerator:expanded:';
@@ -593,17 +621,11 @@ const buildShedRung = (entry: PersistableStoryEntry, rung: number): PersistableS
 };
 
 // OLDEST-FIRST comparator for make-room shedding (see saveRecordsToStorage
-// pass 2). Keyed by lastActionedAt (client-owned user-action stamp) falling
-// back to createdDate — the same recency key the sidebar sorts by. Stories
-// with no usable timestamp sort first (we know least about them, so they are
-// the safest to shed).
-const oldestFirst = (a: PersistableStoryEntry, b: PersistableStoryEntry): number => {
-    const timeOf = (entry: PersistableStoryEntry): number => {
-        const parsed = Date.parse(entry.lastActionedAt || entry.createdDate || '');
-        return Number.isNaN(parsed) ? 0 : parsed;
-    };
-    return timeOf(a) - timeOf(b);
-};
+// pass 2). Use the same latest-of-local-action/server-update/creation key as
+// the sidebar. Stories with no usable timestamp sort first (we know least
+// about them, so they are the safest to shed).
+const oldestFirst = (a: PersistableStoryEntry, b: PersistableStoryEntry): number =>
+    storyRecencyTime(a) - storyRecencyTime(b);
 
 // Per-story persistence state — WHAT IS CURRENTLY IN THE STORY'S KEY. The
 // fingerprint is the cheap structural signature (storyCacheFingerprint —
@@ -842,7 +864,7 @@ const removeLegacyBlob = (): void => {
  * full cache would mark the new story as "cache write failed" even though
  * plenty of shedable content exists. When
  * a story failed its own ladder, the OLDEST cached stories (recency key:
- * lastActionedAt || createdDate — the sidebar's own sort key) are degraded
+ * storyRecencyAt — the sidebar's shared sort key) are degraded
  * ONE RUNG at a time (trim revision history → metadata-only), retrying the
  * failed story's full ladder after each step, until it fits or nothing
  * shedable remains. This is the old single-blob ladder's space-reclaiming
@@ -1030,16 +1052,11 @@ export const loadRecordsFromIdbMirror = async (): Promise<StoryEntry[] | null> =
         }
         // Rehydrate with the same defaults loadRecordsFromStorage applies
         // (transient flags reset, legacy fields defaulted), then order
-        // NEWEST-FIRST by the sidebar's sort key (lastActionedAt falling
-        // back to createdDate) — storyCacheGet returns key-lexicographic
-        // order, which is meaningless for the store's records ordering.
+        // NEWEST-FIRST by the sidebar's shared recency key — storyCacheGet
+        // returns key-lexicographic order, which is meaningless for records.
         return mirrored
             .map((entry) => rehydratePersistable(entry as PersistableStoryEntry))
-            .sort(
-                (a, b) =>
-                    Date.parse(b.lastActionedAt || b.createdDate || '0') -
-                    Date.parse(a.lastActionedAt || a.createdDate || '0')
-            );
+            .sort((a, b) => storyRecencyTime(b) - storyRecencyTime(a));
     } catch {
         return null;
     }
@@ -1258,11 +1275,10 @@ export type StoryEntry = {
     // count: selecting a story or reading its content is read-only (GET) and
     // must never change this timestamp. Deliberately NOT the server's
     // last-modified time either: background generation writes, poll
-    // refreshes, and list syncs NEVER touch this field, so the sidebar's
-    // "last actioned on top" ordering reflects what the user changed, not
-    // what they looked at or what the server wrote. Optional: entries that
-    // predate the feature (legacy localStorage cache, freshly synced server
-    // stories) have undefined and fall back to createdDate for sorting.
+    // refreshes, and list syncs NEVER touch this field. storyRecencyAt combines
+    // it with lastUpdatedAt and createdDate for the sidebar's "most recently
+    // active on top" ordering. Optional: entries that predate the feature
+    // (legacy localStorage cache, freshly synced server stories) have undefined.
     // Persisted with the records cache so the ordering survives page reloads.
     lastActionedAt?: string;
     // The story's last-updated timestamp from the server (ISO string): the

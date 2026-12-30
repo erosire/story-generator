@@ -25,6 +25,7 @@ import {
     loadRecordsFromIdbMirror,
     upgradeRecordsFromIdbMirror,
     mergeServerStoryList,
+    storyRecencyAt,
     saveRecordsToStorage,
     didLastSaveFail,
     didLastMirrorWriteFail,
@@ -138,6 +139,43 @@ describe('lastActionedAt (user-action timestamp)', () => {
         expect(records[0].lastActionedAt).toBeUndefined();
         // createdDate still hydrates (the sorting fallback) for legacy entries.
         expect(records[0].createdDate).toBe('2026-08-01T00:00:00.000Z');
+    });
+});
+
+describe('storyRecencyAt', () => {
+    it('selects the latest local action, server update, or creation timestamp', () => {
+        expect(
+            storyRecencyAt({
+                createdDate: '2026-08-01T00:00:00.000Z',
+                lastActionedAt: '2026-08-03T00:00:00.000Z',
+                lastUpdatedAt: '2026-08-02T00:00:00.000Z'
+            })
+        ).toBe('2026-08-03T00:00:00.000Z');
+        expect(
+            storyRecencyAt({
+                createdDate: '2026-08-01T00:00:00.000Z',
+                lastActionedAt: '2026-08-02T00:00:00.000Z',
+                lastUpdatedAt: '2026-08-04T00:00:00.000Z'
+            })
+        ).toBe('2026-08-04T00:00:00.000Z');
+        expect(
+            storyRecencyAt({
+                createdDate: '2026-08-05T00:00:00.000Z',
+                lastActionedAt: '2026-08-02T00:00:00.000Z',
+                lastUpdatedAt: '2026-08-03T00:00:00.000Z'
+            })
+        ).toBe('2026-08-05T00:00:00.000Z');
+    });
+
+    it('ignores missing and invalid timestamps and retains the empty fallback', () => {
+        expect(
+            storyRecencyAt({
+                createdDate: '2026-08-01T00:00:00.000Z',
+                lastActionedAt: '',
+                lastUpdatedAt: 'not-a-date'
+            })
+        ).toBe('2026-08-01T00:00:00.000Z');
+        expect(storyRecencyAt({})).toBe('');
     });
 });
 
@@ -1389,6 +1427,32 @@ describe('IndexedDB mirror (saveRecordsToStorage / loadRecordsFromIdbMirror)', (
         const healed = loadRecordsFromStorage();
         expect(healed.length).toBe(1);
         expect(healed[0].storyId).toBe('recover-1');
+    });
+
+    it('orders recovered stories by the latest server update as well as creation', async () => {
+        const serverUpdated = makeEntry({
+            id: 1,
+            storyId: 'recover-server-updated',
+            createdDate: '2026-08-01T00:00:00.000Z',
+            lastUpdatedAt: '2026-08-05T00:00:00.000Z'
+        });
+        const createdNewer = makeEntry({
+            id: 2,
+            storyId: 'recover-created-newer',
+            createdDate: '2026-08-03T00:00:00.000Z',
+            lastUpdatedAt: '2026-08-03T00:00:00.000Z'
+        });
+        saveRecordsToStorage([createdNewer, serverUpdated]);
+        await vi.waitFor(async () => {
+            expect(await storyCacheGet()).toHaveLength(2);
+        });
+        localStorage.clear();
+
+        const recovered = await loadRecordsFromIdbMirror();
+        expect(recovered!.map((entry) => entry.storyId)).toEqual([
+            'recover-server-updated',
+            'recover-created-newer'
+        ]);
     });
 
     it('loadRecordsFromIdbMirror returns null when the mirror is empty', async () => {

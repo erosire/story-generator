@@ -24,7 +24,8 @@ import { getActiveStoryJobs, isStoryJobActive, type StoryJob } from './generatio
 //     chapterCompleted denormalization, rename, chapter add/remove) bumps the
 //     mtime, so the dashboard's static memory (localStorage cache) uses this
 //     as the staleness key: a cached record whose lastUpdatedDate differs from
-//     the server's value must be re-fetched.
+//     the server's value must be re-fetched. Job start/release and synchronous
+//     PATCH activity also touch this mtime without changing plotpoint JSON.
 //
 // Note: storyline is intentionally omitted from the list response — it is
 // free-form user text that can be arbitrarily long and is not needed by the

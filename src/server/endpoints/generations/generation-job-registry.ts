@@ -37,6 +37,8 @@
 //    checkpoint; the abort flag clears with the last released job.
 // ---------------------------------------------------------------------------
 
+import { touchStoryLastUpdated } from './story-timestamp';
+
 // The kinds of background work this registry tracks. Exclusive kinds hold the
 // per-story write slot; tracked kinds are visibility-only.
 export type StoryJobKind = 'create' | 'fork' | 'append' | 'resume' | 'expand' | 'rewrite';
@@ -61,7 +63,13 @@ export type StoryJob = {
 // flag marking whether the job HOLDS the story's exclusive write slot. The
 // flag — not the kind — decides what releaseStoryJob frees, so a tracked job
 // can never accidentally release an exclusive slot it does not own.
-type RegistryJob = StoryJob & { exclusive: boolean };
+type RegistryJob = StoryJob & {
+    exclusive: boolean;
+    // Filesystem location is retained internally so releaseStoryJob can touch
+    // the same plotpoint after the background promise settles. It is stripped
+    // from the public StoryJob snapshot below.
+    databaseDir?: string;
+};
 
 // All currently-registered jobs (exclusive + tracked), keyed by jobId.
 const activeJobs = new Map<string, RegistryJob>();
@@ -102,12 +110,22 @@ let jobSequence = 0;
  * protects plotpoint.json writers from each other, and chapter expansion
  * never held that guard before.
  */
-export const acquireStoryJob = (storyId: string, kind: StoryJobKind = 'create'): string | null => {
+export const acquireStoryJob = (storyId: string, kind: StoryJobKind = 'create', databaseDir?: string): string | null => {
     if (exclusiveStoryIds.has(storyId)) return null;
     jobSequence += 1;
-    const job: RegistryJob = { jobId: `job-${jobSequence}`, storyId, kind, startedAt: new Date().toISOString(), exclusive: true };
+    const job: RegistryJob = {
+        jobId: `job-${jobSequence}`,
+        storyId,
+        kind,
+        startedAt: new Date().toISOString(),
+        exclusive: true,
+        databaseDir
+    };
     activeJobs.set(job.jobId, job);
     exclusiveStoryIds.add(storyId);
+    // A rejected acquisition above must not count as story activity. Once the
+    // exclusive slot is owned, the start of the request is a persistent update.
+    touchStoryLastUpdated(databaseDir);
     return job.jobId;
 };
 
@@ -120,10 +138,20 @@ export const acquireStoryJob = (storyId: string, kind: StoryJobKind = 'create'):
  * guard). Returns the jobId the caller must pass to `releaseStoryJob` when
  * the background promise settles.
  */
-export const trackStoryJob = (storyId: string, kind: StoryJobKind): string => {
+export const trackStoryJob = (storyId: string, kind: StoryJobKind, databaseDir?: string): string => {
     jobSequence += 1;
-    const job: RegistryJob = { jobId: `job-${jobSequence}`, storyId, kind, startedAt: new Date().toISOString(), exclusive: false };
+    const job: RegistryJob = {
+        jobId: `job-${jobSequence}`,
+        storyId,
+        kind,
+        startedAt: new Date().toISOString(),
+        exclusive: false,
+        databaseDir
+    };
     activeJobs.set(job.jobId, job);
+    // Tracked expand/rewrite jobs use this same start-of-request timestamp bump;
+    // their chapter-only final writes do not necessarily rewrite plotpoint.json.
+    touchStoryLastUpdated(databaseDir);
     return job.jobId;
 };
 
@@ -138,11 +166,14 @@ export const trackStoryJob = (storyId: string, kind: StoryJobKind): string => {
  * nothing left to abort, and a stale flag would make a future job for the
  * same storyId die on its first boundary check.
  */
-export const releaseStoryJob = (jobId: string): void => {
+export const releaseStoryJob = (jobId: string, databaseDir?: string): void => {
     const job = activeJobs.get(jobId);
     if (!job) return;
     if (job.exclusive) exclusiveStoryIds.delete(job.storyId);
     activeJobs.delete(jobId);
+    // The job record is deleted above, so use its retained story directory (or
+    // the optional caller override) to mark completion/failure as activity.
+    touchStoryLastUpdated(databaseDir ?? job.databaseDir);
     // No more active jobs for this story → the abort signal has nowhere left
     // to land; drop it so the next job starts clean.
     if (!isStoryJobActive(job.storyId)) {
@@ -161,15 +192,21 @@ export const releaseStoryJob = (jobId: string): void => {
  * click) — the caller answers with a "no active job" message instead of
  * claiming success.
  */
-export const requestStoryAbort = (storyId: string): number => {
+export const requestStoryAbort = (storyId: string, databaseDir?: string): number => {
     let activeCount = 0;
+    let jobDatabaseDir = databaseDir;
     for (const job of activeJobs.values()) {
-        if (job.storyId === storyId) activeCount++;
+        if (job.storyId === storyId) {
+            activeCount++;
+            jobDatabaseDir ??= job.databaseDir;
+        }
     }
     // Only mark the abort when something is actually running; a no-op abort
-    // must not poison a story that a NEW job might start a moment later.
+    // must not poison a story that a NEW job might start a moment later. An
+    // actual termination is also a user-requested story update.
     if (activeCount > 0) {
         abortedStoryIds.add(storyId);
+        touchStoryLastUpdated(jobDatabaseDir);
     }
     return activeCount;
 };

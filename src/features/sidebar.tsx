@@ -118,7 +118,7 @@ import { TextField, IconButton, ButtonBase } from '@mui/material';
 import { styled, theme } from '../styles';
 import { useStoryStore } from '../context';
 import { fetchStoryList } from '../api';
-import { mergeServerStoryList } from '../context/store';
+import { mergeServerStoryList, storyRecencyAt } from '../context/store';
 import { Badge } from '../components';
 
 // How often to auto-refresh the story list from the server when the dashboard
@@ -545,8 +545,8 @@ export const StorySidebar: React.FC = React.memo(() => {
     // which is how a cleared input restores the full list.
     const searchQuery = search.trim().toLowerCase();
 
-    // The visible tile list: lastActionedAt-ordered (same comparator as
-    // before the search feature), then filtered by the query against the
+    // The visible tile list: newest local action, server update, or creation
+    // first (the shared recency key), then filtered by the query against the
     // tile's visible title text. Case-insensitive substring match — the
     // cheapest useful semantics for a title list (prefix/word-boundary
     // matching would hide "Space Opera" from an "opera" search's siblings
@@ -554,7 +554,7 @@ export const StorySidebar: React.FC = React.memo(() => {
     // records arrays here are small (tens of entries), so no memoization is
     // needed.
     const visibleRecords = [...records]
-        .sort((a, b) => (b.lastActionedAt || b.createdDate).localeCompare(a.lastActionedAt || a.createdDate))
+        .sort((a, b) => storyRecencyAt(b).localeCompare(storyRecencyAt(a)))
         .filter((entry) => {
             // Empty query (or whitespace-only input) shows everything.
             if (!searchQuery) return true;
@@ -705,19 +705,16 @@ export const StorySidebar: React.FC = React.memo(() => {
                     No stories match “{search.trim()}”.
                 </SearchEmptyMessage>
             )}
-            {/* Sort so the LAST ACTIONED story is on top. The sort key is the
-                user-action timestamp (entry.lastActionedAt, bumped ONLY by
-                explicit user actions via touchStory) falling back to
-                createdDate for stories never actioned in this browser
-                (legacy cache entries, freshly synced server stories). Within
-                each group ISO 8601 strings sort correctly as strings in
-                descending order. Background work (generation writes, poll
-                refreshes, list syncs) never changes the key — only the user
-                does. The SEARCH filter is applied AFTER the sort so the
-                visible subset keeps the exact same lastActionedAt ordering
-                the unfiltered list has (filter → re-sort would be equivalent
-                here, but sort-then-filter keeps this a pure presentation
-                concern: nothing about `records` is touched). */}
+            {/* Sort so the most recently active story is on top. storyRecencyAt
+                chooses the latest of the local action timestamp (bumped only
+                by explicit user actions via touchStory), the server's plotpoint
+                mtime, and createdDate. ISO 8601 strings sort correctly as
+                strings in descending order. Background work therefore moves a
+                story up when its server update lands, while selection remains
+                read-only. The SEARCH filter is applied AFTER the sort so the
+                visible subset keeps the exact same ordering (sort-then-filter
+                keeps this a pure presentation concern: nothing about `records`
+                is touched). */}
             {visibleRecords.map((entry) => {
                 const isSelected = selected?.id === entry.id;
                 const chapterBadge = entry.data?.chapters && entry.data.chapters.length > 0

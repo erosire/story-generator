@@ -657,6 +657,56 @@ describe('StoryGeneratorApp', () => {
         expect(readSidebarOrder()).toEqual(['story-tab-recent-story', 'story-tab-old-story']);
     });
 
+    it('orders a newer server update first without reordering on selection', async () => {
+        const dayMs = 86_400_000;
+        const serverUpdated = {
+            id: 2,
+            storyId: 'updated-story',
+            storyName: 'Updated Tale',
+            title: 'Updated Tale',
+            storyline: '',
+            chapterRequested: 1,
+            chapterCompleted: 0,
+            createdDate: new Date(Date.now() - 2 * dayMs).toISOString(),
+            lastUpdatedAt: new Date().toISOString(),
+            data: { chapters: [], meta: null },
+            status: 'generating' as const,
+            isProcessing: false,
+            error: '',
+            isRemote: true
+        };
+        const recentlyCreated = {
+            id: 1,
+            storyId: 'recent-story',
+            storyName: 'Recent Tale',
+            title: 'Recent Tale',
+            storyline: '',
+            chapterRequested: 1,
+            chapterCompleted: 0,
+            createdDate: new Date(Date.now() - dayMs).toISOString(),
+            data: { chapters: [], meta: null },
+            status: 'generating' as const,
+            isProcessing: false,
+            error: '',
+            isRemote: true
+        };
+
+        render(
+            <StoryGeneratorApp
+                configOverrides={{ baseUrl: BASE_URL, pollIntervalMs: POLL_INTERVAL_MS }}
+                initialStore={{ records: [recentlyCreated, serverUpdated] }}
+            />
+        );
+
+        expect(readSidebarOrder()).toEqual(['story-tab-updated-story', 'story-tab-recent-story']);
+
+        fireEvent.click(screen.getByTestId('story-tab-recent-story'));
+        await waitFor(() => {
+            expect(screen.getByTestId('story-tab-recent-story').getAttribute('aria-pressed')).toBe('true');
+        });
+        expect(readSidebarOrder()).toEqual(['story-tab-updated-story', 'story-tab-recent-story']);
+    });
+
     it('moves the story to the top of the sidebar when a chapter action (re-expand) is triggered', async () => {
         const fetchMock = globalThis.fetch as any;
         const dayMs = 86_400_000;

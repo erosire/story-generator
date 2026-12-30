@@ -23,6 +23,7 @@ import {
     createStoryClient,
     expandChapter,
     resolveStoryClientModel,
+    resolveStoryboardDir,
     writeChapterFiles,
     writeChapterPayload
 } from './story-utils';
@@ -907,6 +908,11 @@ export const generationCreateNewStory = asHandlerMethod(async (_, parameters, va
         };
     }
 
+    // The registry retains this directory on each job so start/release/abort
+    // can touch plotpoint.json even though the registry API is storyId-based.
+    // Create/fork may not have created the directory yet; the helper no-ops.
+    const databaseDir = resolveStoryboardDir(projectRoot, storyId);
+
     // ── Validate the per-request LLM clientId (optional) ──────────────────
     // Runs BEFORE the fork/create branches so both paths share one contract:
     // an explicit unknown or non-string clientId is a 400, an absent clientId
@@ -954,7 +960,7 @@ export const generationCreateNewStory = asHandlerMethod(async (_, parameters, va
         // storyId (see generation-job-registry.ts). The returned jobId is
         // what releases the slot — release-by-id keeps the release tied to
         // THIS job even if other jobs were registered for the story meanwhile.
-        const jobId = acquireStoryJob(storyId, 'fork');
+        const jobId = acquireStoryJob(storyId, 'fork', databaseDir);
         if (!jobId) {
             return {
                 status: 400,
@@ -1020,7 +1026,7 @@ export const generationCreateNewStory = asHandlerMethod(async (_, parameters, va
         // generation takes seconds to minutes; the dashboard's GET polling
         // picks up the rewritten plotpoint.json when it lands. The per-request
         // clientId (validated above) selects the model for the plotline call.
-        const jobId = acquireStoryJob(storyId, 'append');
+        const jobId = acquireStoryJob(storyId, 'append', databaseDir);
         if (!jobId) {
             return {
                 status: 400,
@@ -1085,7 +1091,7 @@ export const generationCreateNewStory = asHandlerMethod(async (_, parameters, va
         // Start the resume in the background (fire-and-forget), guarded by the
         // job registry so a click during genuine in-flight generation is a
         // clean 400 instead of two writers corrupting plotpoint.json.
-        const jobId = acquireStoryJob(storyId, 'resume');
+        const jobId = acquireStoryJob(storyId, 'resume', databaseDir);
         if (!jobId) {
             return {
                 status: 400,
@@ -1167,7 +1173,7 @@ export const generationCreateNewStory = asHandlerMethod(async (_, parameters, va
     // (generateStory fs.mkdirSync, line 64), and stops create from racing a
     // resume already running for the same story. The returned jobId releases
     // the slot when the background promise settles.
-    const jobId = acquireStoryJob(storyId, 'create');
+    const jobId = acquireStoryJob(storyId, 'create', databaseDir);
     if (!jobId) {
         return {
             status: 400,

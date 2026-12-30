@@ -35,7 +35,6 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { asHandlerMethod } from '@underload/service';
 import {
-    DATABASE_BASE_DIR,
     ensureClients,
     MIN_WORDS_PER_CHAPTER,
     parseClientId,
@@ -53,6 +52,8 @@ import {
     readPlotpointData,
     remapExpansionOperations,
     resolveStoryClientModel,
+    resolveStoryboardDir,
+    touchStoryLastUpdated,
     writeChapterFiles,
     writeChapterPayload
 } from './story-utils';
@@ -70,12 +71,20 @@ export const generationUpdateChapter = asHandlerMethod(async (_, parameters, var
         };
     }
 
+    // Resolve the shared database root before the abort branch as well: abort
+    // is a synchronous story update and needs the same plotpoint location as
+    // the later chapter operations.
+    const projectRoot = variables.root;
+    const databaseDir = resolveStoryboardDir(projectRoot, storyId);
+    const chapterDir = path.join(databaseDir, 'chapter');
+
     // ── Abort-job branch (the dashboard's Terminate button) ──────────────
     // body.abortJob === true requests termination of every active background
     // job for this story (create/fork/append/resume exclusive jobs and
-    // tracked expand/rewrite jobs alike). Pure registry operation — no files
-    // are read or written, and no clientId is involved (abort does no LLM
-    // work). The marked flows throw at their NEXT checkpoint boundary
+    // tracked expand/rewrite jobs alike). This is a registry operation plus a
+    // mtime-only plotpoint touch; plotpoint JSON content is not rewritten and
+    // no clientId is involved (abort does no LLM work). The marked flows throw
+    // at their NEXT checkpoint boundary
     // (assertStoryExists-style guards) and retire themselves through the
     // standard .finally(releaseStoryJob) — an LLM call already in flight is
     // not cut mid-stream, the abort lands at the next chapter boundary.
@@ -83,7 +92,7 @@ export const generationUpdateChapter = asHandlerMethod(async (_, parameters, var
     // UI's list sync and this click) — reported so the client doesn't claim
     // a termination that never happened.
     if (body.abortJob === true) {
-        const aborted = requestStoryAbort(storyId);
+        const aborted = requestStoryAbort(storyId, databaseDir);
         console.log(
             aborted > 0
                 ? `[PATCH] Abort requested for story '${storyId}' — ${aborted} active job(s) will terminate at their next checkpoint`
@@ -122,11 +131,6 @@ export const generationUpdateChapter = asHandlerMethod(async (_, parameters, var
         };
     }
     const clientId = clientIdCheck.clientId;
-
-    // Resolve the shared database root and the story-generator-owned directory.
-    const projectRoot = variables.root;
-    const databaseDir = path.join(projectRoot, DATABASE_BASE_DIR, storyId);
-    const chapterDir = path.join(databaseDir, 'chapter');
 
     // Verify the story exists
     if (!fs.existsSync(databaseDir)) {
@@ -363,6 +367,9 @@ export const generationUpdateChapter = asHandlerMethod(async (_, parameters, var
         if (existingRevisions.length === 0 && wasComplete) {
             decrementPlotpointChapterCompleted(databaseDir);
         }
+        // Revision deletion writes only chapter JSON when other revisions
+        // remain, so explicitly advance the story's mtime in either case.
+        touchStoryLastUpdated(databaseDir);
 
         console.log(
             `[PATCH] Deleted chapter ${deleteChapterIndex} revision ${targetRevisionIndex} for story '${storyId}' (remaining: ${existingRevisions.length})`
@@ -633,7 +640,7 @@ export const generationUpdateChapter = asHandlerMethod(async (_, parameters, var
         // only — it never blocked other work and must keep that behavior) so
         // the collection endpoint reports the story as `processing` while the
         // background thread runs, and the sidebar tile animates.
-        const rewriteJobId = trackStoryJob(storyId, 'rewrite');
+        const rewriteJobId = trackStoryJob(storyId, 'rewrite', databaseDir);
         rewriteChapterBg({
             storyId,
             storyline: storyMeta.storyline,
@@ -798,7 +805,7 @@ export const generationUpdateChapter = asHandlerMethod(async (_, parameters, var
     // The re-expansion registers a NON-exclusive tracked job (visibility only
     // — same reasoning as the rewrite branch above) so the sidebar tile
     // animates while the background thread runs.
-    const expandJobId = trackStoryJob(storyId, 'expand');
+    const expandJobId = trackStoryJob(storyId, 'expand', databaseDir);
     reExpandChapter({
         storyId,
         storyline: storyMeta.storyline,

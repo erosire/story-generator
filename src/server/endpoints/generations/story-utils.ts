@@ -442,6 +442,11 @@ export const resolveStoryClientModel = (client: ReturnType<typeof createStoryCli
  */
 export { OPENING_USER_MESSAGE } from './generation-config';
 
+// Shared mtime-only activity touch used by the job registry and synchronous
+// PATCH mutations. Kept in a lightweight module so the registry does not pull
+// in the LLM client/config graph merely to update a timestamp.
+export { touchStoryLastUpdated } from './story-timestamp';
+
 /**
  * Build the appending[] context from plotpoint chapter data.
  * Each entry is a plotpoint summary string for one chapter.

@@ -4,6 +4,9 @@
  * process-local state, so every test fully drains it (release/track pairs)
  * to keep the suite order-independent.
  */
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
     acquireStoryJob,
@@ -225,5 +228,53 @@ describe('generation-job-registry', () => {
 
         releaseStoryJob(a!);
         releaseStoryJob(b!);
+    });
+
+    it('touches plotpoint mtime at exclusive job start and release without changing JSON', () => {
+        const databaseDir = fs.mkdtempSync(path.join(os.tmpdir(), 'story-job-mtime-'));
+        const plotpointPath = path.join(databaseDir, 'plotpoint.json');
+        const originalJson = JSON.stringify({ storyId: 'story-mtime', status: 'completed' }, null, 2);
+        fs.writeFileSync(plotpointPath, originalJson, 'utf-8');
+        const oldTimestamp = new Date('2026-08-29T11:00:00.000Z');
+        fs.utimesSync(plotpointPath, oldTimestamp, oldTimestamp);
+
+        const jobId = acquireStoryJob('story-mtime', 'append', databaseDir);
+        try {
+            expect(jobId).not.toBeNull();
+            expect(fs.statSync(plotpointPath).mtime.toISOString()).toBe(FROZEN_NOW.toISOString());
+            expect(fs.readFileSync(plotpointPath, 'utf-8')).toBe(originalJson);
+
+            releaseStoryJob(jobId!);
+            expect(fs.statSync(plotpointPath).mtime.toISOString()).toBe('2026-08-29T12:00:00.001Z');
+            expect(fs.readFileSync(plotpointPath, 'utf-8')).toBe(originalJson);
+        } finally {
+            releaseStoryJob(jobId!);
+            fs.rmSync(databaseDir, { recursive: true, force: true });
+        }
+    });
+
+    it('touches mtime for an actual abort and leaves an idle abort unchanged', () => {
+        const databaseDir = fs.mkdtempSync(path.join(os.tmpdir(), 'story-abort-mtime-'));
+        const plotpointPath = path.join(databaseDir, 'plotpoint.json');
+        fs.writeFileSync(plotpointPath, JSON.stringify({ storyId: 'story-abort-mtime' }), 'utf-8');
+        const oldTimestamp = new Date('2026-08-29T11:00:00.000Z');
+        fs.utimesSync(plotpointPath, oldTimestamp, oldTimestamp);
+
+        expect(requestStoryAbort('story-idle-mtime', databaseDir)).toBe(0);
+        expect(fs.statSync(plotpointPath).mtime.toISOString()).toBe(oldTimestamp.toISOString());
+
+        const jobId = trackStoryJob('story-abort-mtime', 'expand', databaseDir);
+        const startedTimestamp = fs.statSync(plotpointPath).mtime;
+        try {
+            expect(requestStoryAbort('story-abort-mtime')).toBe(1);
+            const abortedTimestamp = fs.statSync(plotpointPath).mtime;
+            expect(abortedTimestamp.getTime()).toBe(startedTimestamp.getTime() + 1);
+
+            releaseStoryJob(jobId);
+            expect(fs.statSync(plotpointPath).mtime.getTime()).toBe(abortedTimestamp.getTime() + 1);
+        } finally {
+            releaseStoryJob(jobId);
+            fs.rmSync(databaseDir, { recursive: true, force: true });
+        }
     });
 });
