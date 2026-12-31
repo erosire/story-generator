@@ -564,6 +564,7 @@ describe('StoryGeneratorApp', () => {
         expect(dialog.getAttribute('aria-modal')).toBe('true');
         expect(dialog.getAttribute('aria-labelledby')).toBe('rename-dialog-title');
         expect(input.value).toBe('Original title');
+        expect(input.maxLength).toBe(255);
         // MUI TextField/Button merge their own classes with the hook classes —
         // the contract is that the hooks are present, not exclusive.
         expect(input.className).toContain('sg-dialog-input');
@@ -573,6 +574,17 @@ describe('StoryGeneratorApp', () => {
         // Whitespace-only input is not a valid title and disables confirmation.
         fireEvent.change(input, { target: { value: '   ' } });
         expect(confirm.disabled).toBe(true);
+
+        // The boundary is inclusive, while a programmatically supplied 256th
+        // character disables and blocks submission despite native maxLength.
+        fireEvent.change(input, { target: { value: 'T'.repeat(255) } });
+        expect(confirm.disabled).toBe(false);
+        fireEvent.change(input, { target: { value: 'T'.repeat(256) } });
+        expect(confirm.disabled).toBe(true);
+        fireEvent.click(confirm);
+        expect(
+            (globalThis.fetch as any).mock.calls.some(([, init]: any[]) => init?.method === 'PATCH')
+        ).toBe(false);
 
         // A non-empty title restores the primary action, and cancel closes the
         // dialog without changing the title shown in the header.
@@ -914,6 +926,75 @@ describe('StoryGeneratorApp', () => {
         // generation-triggering actions (expand/rewrite/append/resume/fork).
         await waitFor(() => {
             expect(readSidebarOrder()).toEqual(['story-tab-old-story', 'story-tab-recent-story']);
+        });
+    });
+
+    it('clamps the local fork title to 255 characters', async () => {
+        const fetchMock = globalThis.fetch as any;
+        const sourceName = 'T'.repeat(255);
+        const sourceStory = {
+            id: 1,
+            storyId: 'legacy-ui-story',
+            storyName: sourceName,
+            title: sourceName,
+            storyline: 'Legacy storyline',
+            chapterRequested: 1,
+            chapterCompleted: 0,
+            createdDate: '2026-08-01T12:00:00.000Z',
+            data: {
+                chapters: [
+                    {
+                        chapterNumber: '1',
+                        chapterIndex: 0,
+                        title: 'Chapter One',
+                        plotpoints: ['Plot one'],
+                        expanded: false,
+                        canReExpand: true
+                    }
+                ],
+                meta: { storyline: 'Legacy storyline', chapterCount: 1, createdAt: '2026-08-01T12:00:00.000Z' }
+            },
+            status: 'generating' as const,
+            isProcessing: false,
+            error: '',
+            isRemote: true
+        };
+        let forkStoryId = '';
+        fetchMock.mockImplementation((url: string, init?: any) => {
+            if (init?.method === 'POST') {
+                forkStoryId = String(url.split('/').pop() ?? '');
+                return Promise.resolve(mockResponse(200, { storyId: forkStoryId }));
+            }
+            if (!init || init.method === 'GET') {
+                if (url.includes(sourceStory.storyId)) {
+                    return Promise.resolve(mockResponse(200, sourceStory.data));
+                }
+                return Promise.resolve(mockResponse(200, { stories: [] }));
+            }
+            return Promise.resolve(mockResponse(200, {}));
+        });
+
+        render(
+            <StoryGeneratorApp
+                configOverrides={{ baseUrl: BASE_URL, pollIntervalMs: POLL_INTERVAL_MS }}
+                initialStore={{ records: [sourceStory], selected: sourceStory }}
+            />
+        );
+        const forkButton = await waitFor(() => screen.getByTestId('chapter-0-fork'));
+        await act(async () => {
+            fireEvent.click(forkButton);
+        });
+
+        const expectedTitle = `fork-${'T'.repeat(250)}`;
+        await waitFor(() => {
+            expect(forkStoryId.startsWith('fork-')).toBe(true);
+            expect(screen.getByText(expectedTitle).textContent).toBe(expectedTitle);
+        });
+        expect(expectedTitle).toHaveLength(255);
+        const post = fetchMock.mock.calls.find(([, init]: any[]) => init?.method === 'POST');
+        expect(JSON.parse(post![1].body)).toEqual({
+            forkFrom: { sourceStoryId: sourceStory.storyId, chapterIndex: 0 },
+            clientId: 'local/basalt'
         });
     });
 

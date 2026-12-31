@@ -21,6 +21,15 @@ import {
     TARGET_WORD_COUNT_PROMPT,
     useApiMethod
 } from './generation-config';
+import {
+    buildChapterTitleReplacementMap,
+    isTitleTooLong,
+    MAX_TITLE_LENGTH,
+    replaceChapterTitleMap,
+    safeChapterTitle,
+    safeStoryName,
+    sanitizeChapterTitleFields
+} from '../../../titleValidation';
 
 // ---------------------------------------------------------------------------
 // Types
@@ -452,14 +461,19 @@ export { touchStoryLastUpdated } from './story-timestamp';
  * Each entry is a plotpoint summary string for one chapter.
  */
 export const buildAppendingFromChapters = (
-    chapters: Array<{ number: string; title: string; plotpoints: string[] }>
+    chapters: Array<{ number?: string; title: string; plotpoints: string[] }>
 ): string[] => {
     const appending: string[] = [];
-    for (const { number, title, plotpoints } of chapters) {
+    for (const [index, { number, title, plotpoints }] of chapters.entries()) {
         if (!Array.isArray(plotpoints) || plotpoints.length === 0) {
             continue;
         }
-        const entry = [`> ${number}: ${title}`, '\n\n', plotpoints.map((plot) => `- ${plot}`).join('\n')].join('\n\n');
+        // Context summaries are newly persisted strings, so use the same
+        // stored-number fallback as plotpoint.json rather than embedding a
+        // legacy overlong title.
+        const chapterNumber = String(number || index + 1);
+        const safeTitle = safeChapterTitle(title, chapterNumber);
+        const entry = [`> ${chapterNumber}: ${safeTitle}`, '\n\n', plotpoints.map((plot) => `- ${plot}`).join('\n')].join('\n\n');
         appending.push(entry);
     }
     return appending;
@@ -498,6 +512,10 @@ const rollbackFailedChapterExpansion = (
     try {
         if (!fs.existsSync(chapterJsonPath)) return;
         const chapterJson: Record<string, any> = JSON.parse(fs.readFileSync(chapterJsonPath, 'utf-8'));
+        // Capture the story-wide map before legacy result/history fields are
+        // migrated away. It includes plotpoint-only titles as well as nested
+        // payload titles and skips ambiguous duplicate strings.
+        const titleReplacements = buildStoryChapterTitleReplacements(path.dirname(chapterDir), chapterDir);
         // Migrate legacy fields before removing only this operation's own
         // placeholders. Copied streaming entries are not in the operation set
         // and therefore survive both same-model and different-model failures.
@@ -515,6 +533,24 @@ const rollbackFailedChapterExpansion = (
                 revisions.splice(index, 1);
             }
         }
+        // Sanitize the legacy title and any exact title occurrences in the
+        // stored context before the rollback JSON is written. The stored
+        // chapterNumber is authoritative for non-sequential legacy chapters.
+        const storedChapterNumber = chapterJson.chapterNumber || chapterIndex + 1;
+        const safeTitle = safeChapterTitle(chapterJson.title, storedChapterNumber);
+        if (chapterJson.context && typeof chapterJson.context === 'object') {
+            chapterJson.context.request = replaceChapterTitleMap(
+                chapterJson.context.request,
+                titleReplacements
+            );
+            if (Array.isArray(chapterJson.context.appending)) {
+                chapterJson.context.appending = chapterJson.context.appending.map((entry: unknown) =>
+                    replaceChapterTitleMap(entry, titleReplacements)
+                );
+            }
+        }
+        sanitizeChapterTitleFields(chapterJson, storedChapterNumber);
+        chapterJson.title = safeTitle;
         chapterJson.revisions = revisions;
         fs.writeFileSync(chapterJsonPath, JSON.stringify(chapterJson, null, 2), 'utf-8');
 
@@ -530,7 +566,7 @@ const rollbackFailedChapterExpansion = (
             const restoreTitle =
                 typeof chapterJson.title === 'string' && chapterJson.title.length > 0
                     ? chapterJson.title
-                    : `Chapter ${chapterIndex + 1}`;
+                    : `Chapter ${storedChapterNumber}`;
             fs.writeFileSync(chapterFilePath, `## ${restoreTitle}\n\n${latest.content}`, 'utf-8');
         } else if (fs.existsSync(chapterFilePath)) {
             fs.rmSync(chapterFilePath);
@@ -584,6 +620,11 @@ const expandChapterInternal = async (opts: {
     let content: string = '';
     let wordCount = 0;
     let attempts = 0;
+    // Track call failures so title validation retries even when a caller does
+    // not set minWords. Retain only the title error for the terminal throw;
+    // existing empty/sub-minimum error messages remain unchanged.
+    let attemptError: Error | null = null;
+    let titleValidationError: Error | null = null;
 
     // Write chapter to chapter/chapter-XXX.md with zero-padded index
     const paddedNumber = String(chapterIndex + 1).padStart(3, '0');
@@ -655,6 +696,8 @@ const expandChapterInternal = async (opts: {
     };
 
     do {
+        attemptError = null;
+        titleValidationError = null;
         assertStoryExists();
         attempts++;
 
@@ -693,7 +736,10 @@ const expandChapterInternal = async (opts: {
                 callStructured(contextClient, {
                     request: attemptRequest,
                     response: Type.Object({
-                        title: Type.String({ description: 'the title of the expanded chapter' }),
+                        title: Type.String({
+                            maxLength: MAX_TITLE_LENGTH,
+                            description: 'the title of the expanded chapter'
+                        }),
                         content: Type.String({ description: 'the content of the expanded chapter' })
                     }),
                     onUpdate: async (rawContent: string) => {
@@ -717,8 +763,10 @@ const expandChapterInternal = async (opts: {
                         }
                         chapterProgressiveLastWrite = now;
 
-                        const progressiveTitle =
-                            typeof parsed.title === 'string' ? parsed.title : `Chapter ${chapterNumber}`;
+                        const progressiveTitle = safeChapterTitle(
+                            typeof parsed.title === 'string' ? parsed.title : `Chapter ${chapterNumber}`,
+                            chapterNumber
+                        );
                         const progressiveContent = typeof parsed.content === 'string' ? parsed.content : '';
                         if (progressiveContent.length > 0) {
                             assertStoryExists();
@@ -744,6 +792,9 @@ const expandChapterInternal = async (opts: {
                                 // the new empty array on the final write.
                                 chapterJson.revisions = migrateChapterRevisions(chapterJson);
                                 discardLegacyChapterFields(chapterJson);
+                                // Progressive JSON can inherit a legacy skeleton
+                                // title; sanitize it alongside the markdown heading.
+                                chapterJson.title = safeChapterTitle(chapterJson.title, chapterNumber);
                                 const progressiveWordCount = countChapterWords(progressiveContent);
                                 // Only an index explicitly owned by this operation can
                                 // be updated. Copied streaming entries, including
@@ -785,6 +836,15 @@ const expandChapterInternal = async (opts: {
                 stall.promise
             ]));
 
+            // Enforce the title constraint inside the retry try/catch even when
+            // a mocked client bypasses TypeBox validation.
+            if (isTitleTooLong(title)) {
+                titleValidationError = new Error(
+                    `Chapter ${chapterNumber} title must be ${MAX_TITLE_LENGTH} characters or fewer`
+                );
+                throw titleValidationError;
+            }
+
             stall.cancel();
 
             // Immediately after format() returns, check whether the
@@ -801,6 +861,21 @@ const expandChapterInternal = async (opts: {
             }
         } catch (err) {
             stall.cancel();
+            attemptError = err instanceof Error ? err : new Error(String(err));
+            const reason = attemptError.message;
+            const normalizedReason = reason.toLowerCase();
+            // Production TypeBox validation can reject before the explicit
+            // response check runs; preserve the same title-specific terminal
+            // error for that path as for format() mocks.
+            if (
+                !titleValidationError &&
+                reason.includes(String(MAX_TITLE_LENGTH)) &&
+                (normalizedReason.includes('title') || normalizedReason.includes('maxlength') || normalizedReason.includes('length'))
+            ) {
+                titleValidationError = new Error(
+                    `Chapter ${chapterNumber} title must be ${MAX_TITLE_LENGTH} characters or fewer`
+                );
+            }
             const isStallTimeout = err instanceof Error && err.message.includes('timed out');
             if (isStallTimeout) {
                 console.error(
@@ -862,7 +937,10 @@ const expandChapterInternal = async (opts: {
                 console.log(`Word count ${wordCount} is below minimum ${minWords}. Retrying...`);
             }
         }
-    } while (minWords && wordCount < minWords && attempts <= MAX_EXPAND_ATTEMPTS);
+    } while (
+        (attemptError !== null || Boolean(minWords && wordCount < minWords)) &&
+        attempts <= MAX_EXPAND_ATTEMPTS
+    );
 
     // Budget exhausted without usable output — TERMINATE the job instead of
     // proceeding. Throwing routes the failure through the callers' existing
@@ -880,6 +958,11 @@ const expandChapterInternal = async (opts: {
     //      resets content='').
     //   2. Non-empty but sub-minimum content (below minWords) — quality gate
     //      failure after the retry budget.
+    // A persistent overlong title retains its specific validation error so the
+    // background caller can distinguish it from an empty-content failure.
+    if (titleValidationError) {
+        throw titleValidationError;
+    }
     if (typeof content !== 'string' || content.length === 0) {
         throw new Error(
             `Chapter ${chapterNumber} expansion failed after ${attempts} attempt(s) ` +
@@ -931,10 +1014,11 @@ export const expandChapter = async (
  * Build the expansion request prompt for a chapter.
  */
 export const buildExpandRequest = (chapterNumber: string, chapterTitle: string): string => {
+    const safeTitle = safeChapterTitle(chapterTitle, chapterNumber);
     return [
         '> As the world best-selling novel author, you must do the followings:',
         `- The chapter must be minimum of ${TARGET_WORD_COUNT_PROMPT} words!`,
-        `- Expand the chapter "${chapterNumber}: ${chapterTitle}", using the plotpoints provided for the chapter.`,
+        `- Expand the chapter "${chapterNumber}: ${safeTitle}", using the plotpoints provided for the chapter.`,
         '- You must follow each of the plotpoint provided closely, expanding on it and filling in the blank between each of the plotpoints.',
         '- Make sure every actions in the expanded chapter are written in highly graphical explicit details!',
         '- Describe everything in a slow-paced vivid imagery. Expand on every single detail without skipping or glossing over.',
@@ -969,6 +1053,67 @@ export const readChapterPayload = (chapterDir: string, chapterIndex: number): Re
     }
 };
 
+// Build an unambiguous title replacement map from every current plotpoint and
+// chapter payload. During chapter removal, surviving chapters use post-removal
+// numbers, while the removed chapter remains registered with its stored numbers
+// so earlier payload contexts can sanitize references to the removed title.
+export const buildStoryChapterTitleReplacements = (
+    databaseDir: string,
+    chapterDir: string,
+    removeChapterIndex?: number
+): ReadonlyMap<string, string> => {
+    let plotpointChapters: any[] = [];
+    try {
+        const plotpoint = JSON.parse(fs.readFileSync(path.join(databaseDir, 'plotpoint.json'), 'utf-8'));
+        if (Array.isArray(plotpoint.chapters)) plotpointChapters = plotpoint.chapters;
+    } catch {
+        // Payload-only legacy stories can still be sanitized from chapter files.
+    }
+
+    const payloadIndexes = new Set<number>();
+    for (let index = 0; index < plotpointChapters.length; index++) payloadIndexes.add(index);
+    if (fs.existsSync(chapterDir)) {
+        for (const file of fs.readdirSync(chapterDir)) {
+            const match = /^chapter-(\d+)\.json$/.exec(file);
+            if (match) payloadIndexes.add(Number(match[1]) - 1);
+        }
+    }
+
+    const sources = [...payloadIndexes]
+        .sort((left, right) => left - right)
+        .map((index) => {
+            const payload = readChapterPayload(chapterDir, index);
+            const chapter = plotpointChapters[index];
+            const storedPayloadChapterNumber = (payload as any)?.chapterNumber || chapter?.number || index + 1;
+            const storedPlotpointChapterNumber = chapter?.number || index + 1;
+            const isRemoved = removeChapterIndex !== undefined && index === removeChapterIndex;
+            const usePostRemovalNumber = removeChapterIndex !== undefined && !isRemoved;
+            const postRemovalChapterNumber =
+                removeChapterIndex !== undefined && index >= removeChapterIndex ? index : index + 1;
+            return {
+                payload,
+                chapterNumber: usePostRemovalNumber ? postRemovalChapterNumber : storedPayloadChapterNumber,
+                plotpointChapterNumber: usePostRemovalNumber
+                    ? postRemovalChapterNumber
+                    : storedPlotpointChapterNumber,
+                plotpointTitle: chapter?.title
+            };
+        });
+    return buildChapterTitleReplacementMap(sources);
+};
+
+// Keep incidental counter/read writes from persisting legacy overlong chapter
+// titles and storyName values. The directory name is the fallback storyId when
+// older plotpoint files omit their own storyId field.
+const sanitizeStoredPlotpoint = (data: any, storyId: string): void => {
+    if (data?.storyName) data.storyName = safeStoryName(data.storyName, data.storyId || storyId);
+    if (!Array.isArray(data?.chapters)) return;
+    data.chapters = data.chapters.map((chapter: any, index: number) => ({
+        ...chapter,
+        title: safeChapterTitle(chapter?.title, chapter?.number || index + 1)
+    }));
+};
+
 /**
  * Increment the chapterCompleted counter in plotpoint.json.
  * Called when a chapter transitions from incomplete (no finalized revisions)
@@ -978,6 +1123,7 @@ export const incrementPlotpointChapterCompleted = (databaseDir: string): void =>
     const plotpointJsonPath = path.join(databaseDir, 'plotpoint.json');
     try {
         const data = JSON.parse(fs.readFileSync(plotpointJsonPath, 'utf-8'));
+        sanitizeStoredPlotpoint(data, path.basename(databaseDir));
         data.chapterCompleted = (data.chapterCompleted ?? 0) + 1;
         fs.writeFileSync(plotpointJsonPath, JSON.stringify(data, null, 2), 'utf-8');
     } catch {
@@ -996,6 +1142,7 @@ export const decrementPlotpointChapterCompleted = (databaseDir: string): void =>
     const plotpointJsonPath = path.join(databaseDir, 'plotpoint.json');
     try {
         const data = JSON.parse(fs.readFileSync(plotpointJsonPath, 'utf-8'));
+        sanitizeStoredPlotpoint(data, path.basename(databaseDir));
         data.chapterCompleted = Math.max(0, (data.chapterCompleted ?? 0) - 1);
         fs.writeFileSync(plotpointJsonPath, JSON.stringify(data, null, 2), 'utf-8');
     } catch {
@@ -1020,6 +1167,9 @@ export const readPlotpointData = (
         const raw = fs.readFileSync(plotpointJsonPath, 'utf-8');
         const data = JSON.parse(raw);
         if (Array.isArray(data.chapters)) {
+            // Expansion prompts and PATCH responses must not reuse a legacy
+            // overlong title; the parsed copy is sanitized, never the file.
+            sanitizeStoredPlotpoint(data, path.basename(databaseDir));
             return data.chapters;
         }
         return null;
@@ -1072,11 +1222,13 @@ export const buildExpansionContext = (opts: {
     const appending: string[] = [];
     for (let i = 0; i < chapters.length; i++) {
         const { number, title, plotpoints } = chapters[i];
+        const storedChapterNumber = number || i + 1;
         // Plotpoint summary — the fallback entry for every chapter without
         // expanded prose (and for chapters outside the rolling window).
-        const header = `> ${typeof number === 'string' && number.length > 0 ? number : i + 1}: ${
-            typeof title === 'string' && title.length > 0 ? title : `Chapter ${i + 1}`
-        }`;
+        const header = `> ${storedChapterNumber}: ${safeChapterTitle(
+            typeof title === 'string' && title.length > 0 ? title : `Chapter ${storedChapterNumber}`,
+            storedChapterNumber
+        )}`;
         let entry =
             Array.isArray(plotpoints) && plotpoints.length > 0
                 ? [header, '\n\n', plotpoints.map((plot) => `- ${plot}`).join('\n')].join('\n\n')
@@ -1096,8 +1248,13 @@ export const buildExpansionContext = (opts: {
                 const rev = revisions[r];
                 if (rev && typeof rev.content === 'string' && rev.content.length > 0) {
                     const payloadTitle = (payload as any).title;
-                    const chapterTitle =
-                        typeof payloadTitle === 'string' && payloadTitle.length > 0 ? payloadTitle : `Chapter ${i + 1}`;
+                    const payloadChapterNumber = (payload as any).chapterNumber || storedChapterNumber;
+                    const chapterTitle = safeChapterTitle(
+                        typeof payloadTitle === 'string' && payloadTitle.length > 0
+                            ? payloadTitle
+                            : `Chapter ${payloadChapterNumber}`,
+                        payloadChapterNumber
+                    );
                     entry = `## ${chapterTitle}\n\n${rev.content}`;
                     break;
                 }
@@ -1227,6 +1384,10 @@ export const writeChapterFiles = (opts: {
         operation: suppliedOperation
     } = opts;
 
+    // Defensive final-writer guard for direct/legacy callers that bypass
+    // expandChapter's response validation.
+    let safeTitle = safeChapterTitle(result.title, chapterNumber);
+
     const paddedNumber = String(chapterIndex + 1).padStart(3, '0');
 
     const chapterFilePath = path.join(chapterDir, `chapter-${paddedNumber}.md`);
@@ -1237,6 +1398,10 @@ export const writeChapterFiles = (opts: {
     // Also supports reading legacy history[], result, expansion, and
     // generationTimeMs entries from older files for migration.
     const chapterJsonPath = path.join(chapterDir, `chapter-${paddedNumber}.json`);
+    // Capture raw plotpoint and payload titles before the completion counter
+    // rewrite sanitizes plotpoint.json. The final context uses the same
+    // unambiguous story-wide mapping as rollback and PATCH propagation.
+    const titleReplacements = buildStoryChapterTitleReplacements(path.dirname(chapterDir), chapterDir);
     const explicitOperation = suppliedOperation ?? result.operation;
     const activeOperations = activeOperationsForChapter(chapterJsonPath);
     if (!explicitOperation && activeOperations.length > 1) {
@@ -1253,9 +1418,16 @@ export const writeChapterFiles = (opts: {
     const operation = explicitOperation ?? unambiguousExpansionOperation(chapterJsonPath);
     try {
         let revisions: StoredChapterRevision[] = [];
+        let previousTitle: unknown;
+        let previousChapterNumber: string | number | undefined;
         try {
             if (fs.existsSync(chapterJsonPath)) {
                 const existing = JSON.parse(fs.readFileSync(chapterJsonPath, 'utf-8'));
+                previousTitle = existing.title;
+                previousChapterNumber = existing.chapterNumber;
+                // Prefer the payload's stored number for a defensive fallback
+                // when a legacy caller supplies a different chapterNumber.
+                safeTitle = safeChapterTitle(result.title, existing.chapterNumber || chapterNumber);
                 // Always migrate legacy history/result/expansion before using the
                 // revisions array; progressive writers may already have created an
                 // empty array and must not hide those legacy entries.
@@ -1337,6 +1509,23 @@ export const writeChapterFiles = (opts: {
             incrementPlotpointChapterCompleted(databaseDir);
         }
 
+        // Replace exact legacy title occurrences in reused context while
+        // preserving unrelated free-form prose and revision content. A previous
+        // title keeps its unambiguous mapping only; ambiguous duplicates remain
+        // untouched instead of receiving another chapter's fallback.
+        const contextSafeTitle =
+            typeof safeTitle === 'string' && safeTitle.length > 0
+                ? safeTitle
+                : `Chapter ${previousChapterNumber || chapterNumber}`;
+        const contextReplacements = new Map(titleReplacements);
+        if (isTitleTooLong(previousTitle) && titleReplacements.has(previousTitle)) {
+            contextReplacements.set(previousTitle, contextSafeTitle);
+        }
+        const safeContextAppending = contextAppending.map((entry) =>
+            replaceChapterTitleMap(entry, contextReplacements)
+        );
+        const safeRequest = replaceChapterTitleMap(request, contextReplacements);
+
         // Write the full payload JSON file — revisions[] is the sole source of truth.
         // No deprecated result object, no expansion, no top-level generationTimeMs.
         const chapterPayload = {
@@ -1345,11 +1534,11 @@ export const writeChapterFiles = (opts: {
             chapterCount,
             chapterNumber,
             chapterIndex,
-            title: result.title,
+            title: safeTitle,
             plotpoints: Array.isArray(plotpoints) ? plotpoints : [],
             context: {
-                appending: contextAppending,
-                request
+                appending: safeContextAppending,
+                request: safeRequest
             },
             config: {
                 systemInstructions: KIMIK2_INSTRUCTIONS,
@@ -1359,7 +1548,7 @@ export const writeChapterFiles = (opts: {
         };
         fs.writeFileSync(chapterJsonPath, JSON.stringify(chapterPayload, null, 2), 'utf-8');
         // Write the readable mirror only after the JSON finalization succeeds.
-        fs.writeFileSync(chapterFilePath, `## ${result.title}\n\n${result.content}`, 'utf-8');
+        fs.writeFileSync(chapterFilePath, `## ${safeTitle}\n\n${result.content}`, 'utf-8');
         console.log(`Chapter markdown written to ${chapterFilePath}`);
         if (operation) unregisterExpansionOperation(chapterJsonPath, operation);
         console.log(`Chapter payload written to ${chapterJsonPath} (revisions: ${revisions.length} total)`);

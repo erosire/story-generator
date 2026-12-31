@@ -4,7 +4,8 @@
 // chapter onwards.
 //
 // Fork semantics:
-//   - Chapters 0..chapterIndex-1 are copied verbatim (both .json and .md).
+//   - Chapters 0..chapterIndex-1 are copied with legacy overlong titles
+//     sanitized in both .json and .md; all other content is preserved.
 //   - Chapters chapterIndex..end are re-expanded using the source story's
 //     stored context (chapter-XXX.json holds the LLM context for each).
 //   - The new story gets its own storyId, plotpoint.json, and chapter folder.
@@ -30,6 +31,15 @@ import {
 // Abort signal from the job registry — a user-requested Terminate (PATCH
 // abortJob) must stop this background flow at its next checkpoint boundary.
 import { isStoryAborted } from './generation-job-registry';
+import {
+    buildChapterTitleReplacementMap,
+    isTitleTooLong,
+    replaceChapterTitleMap,
+    safeChapterTitle,
+    safeStoryName,
+    sanitizeChapterMarkdown,
+    sanitizeChapterTitleFields
+} from '../../../titleValidation';
 
 export type ForkStoryOptions = {
     newStoryId: string;
@@ -64,15 +74,69 @@ export const forkStory = async (options: ForkStoryOptions) => {
 
     // ── Read source metadata ──────────────────────────────────────────────
     const sourceMeta = JSON.parse(fs.readFileSync(sourcePlotpointPath, 'utf-8'));
-    const { storyline, chapterCount, chapters: plotpointChapters } = sourceMeta;
-    // Preserve storyName from source story if it exists; otherwise derive from storyline
-    const storyName = sourceMeta.storyName
+    const { storyline, chapterCount, chapters: sourcePlotpointChapters } = sourceMeta;
+    // Preserve a valid source storyName; otherwise derive from storyline. An
+    // overlong legacy name falls back to the new storyId's first eight chars.
+    const sourceStoryName = sourceMeta.storyName
         || storyline.split('\n')[0].trim().slice(0, 120)
         || storyline.slice(0, 120);
+    const storyName = safeStoryName(sourceStoryName, newStoryId);
 
-    if (!Array.isArray(plotpointChapters) || plotpointChapters.length === 0) {
+    if (!Array.isArray(sourcePlotpointChapters) || sourcePlotpointChapters.length === 0) {
         throw new Error(`Source story '${sourceStoryId}' has no chapters in plotpoint.json`);
     }
+
+    const sourceChapterDir = path.join(sourceDir, 'chapter');
+
+    // Forking remains available for legacy stories, but copied plotline titles
+    // must never carry an overlong malformed value into the new story.
+    const plotpointChapters = sourcePlotpointChapters.map((chapter: any, index: number) => ({
+        ...chapter,
+        title: safeChapterTitle(chapter?.title, chapter?.number || index + 1)
+    }));
+
+    // Register every raw plotpoint/payload title before copying anything. The
+    // map includes nested legacy result/expansion/history titles and suppresses
+    // duplicate strings whose chapters would need different fallbacks.
+    const payloadIndexes = new Set<number>();
+    for (let index = 0; index < sourcePlotpointChapters.length; index++) payloadIndexes.add(index);
+    if (fs.existsSync(sourceChapterDir)) {
+        for (const file of fs.readdirSync(sourceChapterDir)) {
+            const match = /^chapter-(\d+)\.json$/.exec(file);
+            if (match) payloadIndexes.add(Number(match[1]) - 1);
+        }
+    }
+    const titleReplacements = buildChapterTitleReplacementMap(
+        [...payloadIndexes]
+            .sort((left, right) => left - right)
+            .map((index) => {
+                const payload = readChapterPayload(sourceChapterDir, index);
+                const chapter = sourcePlotpointChapters[index];
+                return {
+                    payload,
+                    chapterNumber: (payload as any)?.chapterNumber || chapter?.number || index + 1,
+                    plotpointChapterNumber: chapter?.number || index + 1,
+                    plotpointTitle: chapter?.title
+                };
+            })
+    );
+
+    // Copied payloads can carry the same legacy title in their reusable
+    // request/context. Apply only unambiguous story-wide replacements, leaving
+    // arbitrary prose and revision content untouched.
+    const sanitizeCopiedPayload = (data: any, index: number): void => {
+        const storedChapterNumber = data.chapterNumber || sourcePlotpointChapters[index]?.number || index + 1;
+        data.title = safeChapterTitle(data.title, storedChapterNumber);
+        if (data.context && typeof data.context === 'object') {
+            data.context.request = replaceChapterTitleMap(data.context.request, titleReplacements);
+            if (Array.isArray(data.context.appending)) {
+                data.context.appending = data.context.appending.map((entry: unknown) =>
+                    replaceChapterTitleMap(entry, titleReplacements)
+                );
+            }
+        }
+        sanitizeChapterTitleFields(data, storedChapterNumber);
+    };
 
     if (chapterIndex < 0 || chapterIndex >= plotpointChapters.length) {
         throw new Error(
@@ -87,8 +151,7 @@ export const forkStory = async (options: ForkStoryOptions) => {
     const createdAt = new Date().toISOString();
 
     // ── Copy chapters before the fork point ────────────────────────────────
-    // Chapters 0..chapterIndex-1 are copied verbatim (both .json and .md).
-    const sourceChapterDir = path.join(sourceDir, 'chapter');
+    // Chapters 0..chapterIndex-1 are copied with safe titles (both .json/.md).
 
     // Count how many of the copied chapters are already expanded (have finalized
     // revisions). This sets the initial chapterCompleted so the list endpoint
@@ -144,20 +207,53 @@ export const forkStory = async (options: ForkStoryOptions) => {
 
     for (let i = 0; i < chapterIndex; i++) {
         const padded = String(i + 1).padStart(3, '0');
+        let copiedPayload: any = null;
+        let sourcePayloadTitle: unknown;
 
         // Copy .json
         const srcJson = path.join(sourceChapterDir, `chapter-${padded}.json`);
         if (fs.existsSync(srcJson)) {
             const data = JSON.parse(fs.readFileSync(srcJson, 'utf-8'));
-            // Update storyId in the copied payload
+            copiedPayload = data;
+            sourcePayloadTitle = data.title;
+            // Copied payloads retain their revisions/context but receive the
+            // same legacy-title safeguard as the plotpoint chapter list.
+            sanitizeCopiedPayload(data, i);
             data.storyId = newStoryId;
             fs.writeFileSync(path.join(newChapterDir, `chapter-${padded}.json`), JSON.stringify(data, null, 2), 'utf-8');
         }
 
-        // Copy .md
+        // Copy .md verbatim for valid titles. Stored overlong titles retain the
+        // latest-revision restore behavior; a markdown-only overlong heading is
+        // sanitized independently while preserving its body.
         const srcMd = path.join(sourceChapterDir, `chapter-${padded}.md`);
         if (fs.existsSync(srcMd)) {
-            fs.copyFileSync(srcMd, path.join(newChapterDir, `chapter-${padded}.md`));
+            const destinationMd = path.join(newChapterDir, `chapter-${padded}.md`);
+            const plotpointTitle = sourcePlotpointChapters[i]?.title;
+            const storedChapterNumber =
+                copiedPayload?.chapterNumber || sourcePlotpointChapters[i]?.number || i + 1;
+            const storedTitleOverlong = isTitleTooLong(plotpointTitle) || isTitleTooLong(sourcePayloadTitle);
+            const revisions = copiedPayload ? migrateChapterRevisions(copiedPayload) : [];
+            const latest = [...revisions].reverse().find((revision) => revision.content.length > 0);
+
+            if (storedTitleOverlong && latest) {
+                const rawTitle = isTitleTooLong(sourcePayloadTitle) ? sourcePayloadTitle : plotpointTitle;
+                const safeTitle = safeChapterTitle(rawTitle, storedChapterNumber);
+                fs.writeFileSync(destinationMd, `## ${safeTitle}\n\n${latest.content}`, 'utf-8');
+            } else {
+                const markdown = fs.readFileSync(srcMd, 'utf-8');
+                const safeMarkdown = sanitizeChapterMarkdown(
+                    markdown,
+                    storedChapterNumber,
+                    plotpointTitle,
+                    sourcePayloadTitle
+                );
+                if (safeMarkdown === markdown) {
+                    fs.copyFileSync(srcMd, destinationMd);
+                } else {
+                    fs.writeFileSync(destinationMd, safeMarkdown, 'utf-8');
+                }
+            }
         }
 
         console.log(`[FORK] Copied chapter ${i} to new story '${newStoryId}'`);
@@ -173,6 +269,9 @@ export const forkStory = async (options: ForkStoryOptions) => {
         if (fs.existsSync(srcJson)) {
             const data = JSON.parse(fs.readFileSync(srcJson, 'utf-8'));
             // Update storyId in the payload but keep the rest (context, etc.)
+            // Copied payloads retain their revisions/context but receive the
+            // same legacy-title safeguard as the plotpoint chapter list.
+            sanitizeCopiedPayload(data, i);
             data.storyId = newStoryId;
             fs.writeFileSync(path.join(newChapterDir, `chapter-${padded}.json`), JSON.stringify(data, null, 2), 'utf-8');
         }
@@ -219,7 +318,11 @@ export const forkStory = async (options: ForkStoryOptions) => {
                 // Use the latest revision (last entry) as the expanded content
                 const latestRev = revisions[revisions.length - 1];
                 if (latestRev && typeof latestRev.content === 'string' && latestRev.content.length > 0) {
-                    const chapterTitle = data.title ?? `Chapter ${i + 1}`;
+                    const storedChapterNumber = data.chapterNumber || sourcePlotpointChapters[i]?.number || i + 1;
+                    const chapterTitle = safeChapterTitle(
+                        data.title ?? `Chapter ${storedChapterNumber}`,
+                        storedChapterNumber
+                    );
                     appending[i] = `## ${chapterTitle}\n\n${latestRev.content}`;
                 }
             }

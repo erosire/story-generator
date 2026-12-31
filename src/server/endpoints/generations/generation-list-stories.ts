@@ -3,6 +3,7 @@ import path from 'node:path';
 import { asHandlerMethod } from '@underload/service';
 import { DATABASE_BASE_DIR } from './generation-config';
 import { getActiveStoryJobs, isStoryJobActive, type StoryJob } from './generation-job-registry';
+import { safeStoryName } from '../../../titleValidation';
 
 // Story metadata shape returned by the collection endpoint.
 // Field names differ from what is stored in plotpoint.json:
@@ -126,7 +127,9 @@ export const generationListStories = asHandlerMethod(async (_, parameters, varia
 
                 stories.push({
                     storyId: data.storyId ?? entry.name,
-                    ...(data.storyName ? { storyName: data.storyName } : {}),
+                    ...(data.storyName
+                        ? { storyName: safeStoryName(data.storyName, data.storyId ?? entry.name) }
+                        : {}),
                     chapterRequested,
                     chapterCompleted,
                     // Rename createdAt → createdDate per the API spec

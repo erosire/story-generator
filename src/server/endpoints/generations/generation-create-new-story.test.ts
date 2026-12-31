@@ -136,6 +136,7 @@ vi.mock('@presource/core', async (importOriginal) => {
 // Import handler AND mock target AFTER mocks are set up
 import { CLIENT, resolveClient, DATABASE_BASE_DIR } from './generation-config';
 import { generationCreateNewStory } from './generation-create-new-story';
+import { appendStoryChapters } from './generation-append-story';
 import { generationGetStoryData } from './generation-get-story-data';
 // buildExpandRequest is the real (non-mocked, prompt-only) helper from
 // story-utils — used to build exact expected context.request values in the
@@ -185,6 +186,21 @@ const SUMMARY_SEP = '\n\n\n\n\n\n';
 function plotpointsFor(label: string, count = 10): string[] {
     return Array.from({ length: count }, (_, index) => `${label} ${index + 1}`);
 }
+
+// Pin the create flow's cloned client to one deterministic format spy.
+const pinCreateClient = (formatImpl: (config: any) => Promise<any>) => {
+    const format = vi.fn(formatImpl);
+    vi.mocked(CLIENT.clone).mockReturnValue({
+        system: vi.fn(),
+        user: vi.fn(),
+        assistant: vi.fn(),
+        clone: vi.fn().mockReturnThis(),
+        messages: [],
+        format,
+        structure: vi.fn().mockResolvedValue({ response: {} })
+    } as any);
+    return format;
+};
 
 // Exact bullet rendering used by the production summary/context writer
 // (generation-create-new-story.ts): plotpoints.map((plot) => `- ${plot}`).join('\n').
@@ -1645,6 +1661,116 @@ describe('generationCreateNewStory', () => {
         expect(fs.existsSync(getStoryboardDir(`${storyId}-retry-1`))).toBe(false);
     }, 30000);
 
+    it('accepts a 255-character generated chapter title on the first call', async () => {
+        const storyId = `test-create-title-255-${Date.now()}`;
+        createdStoryIds.push(storyId);
+        const title = 'T'.repeat(255);
+        const plotpoints = plotpointsFor('Boundary plot');
+        const format = pinCreateClient(() => Promise.resolve({ response: { title, plotpoints } }));
+
+        const result = await generationCreateNewStory(
+            mockContext,
+            createMockParameters(storyId, { storyline: TEST_STORYLINE, chapterCount: 1 }),
+            { root: projectRoot }
+        );
+        expect(result.status).toBe(200);
+        const plotpointPath = path.join(getStoryboardDir(storyId), 'plotpoint.json');
+        await vi.waitFor(() => {
+            expect(JSON.parse(fs.readFileSync(plotpointPath, 'utf-8')).status).toBe('completed');
+        });
+
+        expect(format).toHaveBeenCalledTimes(1);
+        expect(JSON.parse(fs.readFileSync(plotpointPath, 'utf-8')).chapters).toEqual([
+            { number: '1', title, plotpoints, model: 'local/basalt' }
+        ]);
+    }, 30000);
+
+    it('retries an overlong generated title and accepts a valid retry', async () => {
+        const storyId = `test-create-title-retry-${Date.now()}`;
+        createdStoryIds.push(storyId);
+        const plotpoints = plotpointsFor('Retry plot');
+        let calls = 0;
+        const format = pinCreateClient(() => {
+            calls++;
+            return Promise.resolve({
+                response: { title: calls === 1 ? 'x'.repeat(256) : 'Recovered Chapter', plotpoints }
+            });
+        });
+
+        await generationCreateNewStory(
+            mockContext,
+            createMockParameters(storyId, { storyline: TEST_STORYLINE, chapterCount: 1 }),
+            { root: projectRoot }
+        );
+        const plotpointPath = path.join(getStoryboardDir(storyId), 'plotpoint.json');
+        await vi.waitFor(() => {
+            expect(JSON.parse(fs.readFileSync(plotpointPath, 'utf-8')).status).toBe('completed');
+        });
+
+        expect(format).toHaveBeenCalledTimes(2);
+        const finalMeta = JSON.parse(fs.readFileSync(plotpointPath, 'utf-8'));
+        expect(finalMeta.chapters).toEqual([
+            { number: '1', title: 'Recovered Chapter', plotpoints, model: 'local/basalt' }
+        ]);
+        expect(finalMeta.validation).toEqual({ valid: true, reason: 'plotline complete', attempt: 1 });
+    }, 30000);
+
+    it('fails after four overlong attempts and stores a safe fallback title', async () => {
+        const storyId = `test-create-title-failure-${Date.now()}`;
+        createdStoryIds.push(storyId);
+        const plotpoints = plotpointsFor('Broken plot');
+        const format = pinCreateClient(() =>
+            Promise.resolve({ response: { title: 'x'.repeat(256), plotpoints } })
+        );
+
+        await generationCreateNewStory(
+            mockContext,
+            createMockParameters(storyId, { storyline: TEST_STORYLINE, chapterCount: 1 }),
+            { root: projectRoot }
+        );
+        const plotpointPath = path.join(getStoryboardDir(storyId), 'plotpoint.json');
+        await vi.waitFor(() => {
+            expect(JSON.parse(fs.readFileSync(plotpointPath, 'utf-8')).status).toBe('failed');
+        });
+
+        expect(format).toHaveBeenCalledTimes(4);
+        const finalMeta = JSON.parse(fs.readFileSync(plotpointPath, 'utf-8'));
+        expect(finalMeta.validation).toEqual({
+            valid: false,
+            reason: 'chapter 1 title exceeds 255 characters',
+            attempt: 3
+        });
+        expect(finalMeta.chapters).toEqual([
+            { number: '1', title: 'Chapter 1', plotpoints, model: 'local/basalt' }
+        ]);
+    }, 30000);
+
+    it('sanitizes an overlong progressive plotline title before writing', async () => {
+        const storyId = `test-create-title-progressive-${Date.now()}`;
+        createdStoryIds.push(storyId);
+        const plotpoints = plotpointsFor('Progressive plot');
+        let progressiveTitle = '';
+        pinCreateClient(async (config: any) => {
+            await config.onUpdate?.(JSON.stringify({ title: 'x'.repeat(256), plotpoints }));
+            const plotpointPath = path.join(getStoryboardDir(storyId), 'plotpoint.json');
+            progressiveTitle = JSON.parse(fs.readFileSync(plotpointPath, 'utf-8')).chapters[0].title;
+            return { response: { title: 'Recovered Chapter', plotpoints } };
+        });
+
+        await generationCreateNewStory(
+            mockContext,
+            createMockParameters(storyId, { storyline: TEST_STORYLINE, chapterCount: 1 }),
+            { root: projectRoot }
+        );
+        const plotpointPath = path.join(getStoryboardDir(storyId), 'plotpoint.json');
+        await vi.waitFor(() => {
+            expect(JSON.parse(fs.readFileSync(plotpointPath, 'utf-8')).status).toBe('completed');
+        });
+
+        expect(progressiveTitle).toBe('Chapter 1');
+        expect(JSON.parse(fs.readFileSync(plotpointPath, 'utf-8')).chapters[0].title).toBe('Recovered Chapter');
+    }, 30000);
+
     // ── Append request (the dashboard's "[->]" append dialog) ─────────────
     // POST { append: { chapterCount, notes? } } against an EXISTING storyId
     // extends that story in place: the LLM generates plotlines for
@@ -1820,6 +1946,15 @@ describe('generationCreateNewStory', () => {
             { timeout: 5000, interval: 10 }
         );
 
+        // Simulate a legacy overlong storyName before append; the successful
+        // metadata rewrite must replace it with the safe storyId fallback.
+        const legacyMeta = JSON.parse(fs.readFileSync(plotpointJsonPath, 'utf-8'));
+        legacyMeta.storyName = 'S'.repeat(256);
+        fs.writeFileSync(plotpointJsonPath, JSON.stringify(legacyMeta, null, 2), 'utf-8');
+        const overlongMdTitle = 'M'.repeat(256);
+        const plotpointMdPath = path.join(getStoryboardDir(storyId), 'plotpoint.md');
+        fs.writeFileSync(plotpointMdPath, `> 1: ${overlongMdTitle}\n\n- legacy plot`, 'utf-8');
+
         // Step 2: append 3 chapters via the SAME storyId, with author notes.
         seenRequests.length = 0;
         const appendResult = await generationCreateNewStory(
@@ -1852,12 +1987,12 @@ describe('generationCreateNewStory', () => {
         expect(appendRequests[0]).toContain('chapters 4 to 6');
 
         // Final plotpoint.json: the new chapters are stored AFTER the current
-        // list, renumbered 4-6, and the story's metadata (storyline,
-        // storyName, createdAt, completed status) survives the append.
+        // list, renumbered 4-6, while story metadata survives and the legacy
+        // overlong storyName is replaced by the safe storyId fallback.
         const finalMeta = JSON.parse(fs.readFileSync(plotpointJsonPath, 'utf-8'));
         expect(finalMeta.storyId).toBe(storyId);
         expect(finalMeta.storyline).toBe(TEST_STORYLINE);
-        expect(finalMeta.storyName).toBe(TEST_STORYLINE);
+        expect(finalMeta.storyName).toBe(storyId.slice(0, 8));
         expect(finalMeta.chapterCount).toBe(6);
         expect(finalMeta.status).toBe('completed');
         expect(finalMeta.chapters).toEqual([
@@ -1881,7 +2016,52 @@ describe('generationCreateNewStory', () => {
         const md = fs.readFileSync(path.join(getStoryboardDir(storyId), 'plotpoint.md'), 'utf-8');
         expect(md).toContain('> 4: New Arc Begins');
         expect(md).toContain('- Plot H');
+        expect(md).not.toContain(overlongMdTitle);
+        expect(md).toContain('> 1: Chapter One');
     }, 30000);
+
+    it('rejects an overlong append title without changing either plotpoint file', async () => {
+        const storyId = `test-append-title-length-${Date.now()}`;
+        createdStoryIds.push(storyId);
+        const storyboardDir = getStoryboardDir(storyId);
+        fs.mkdirSync(path.join(storyboardDir, 'chapter'), { recursive: true });
+        const plotpointJsonPath = path.join(storyboardDir, 'plotpoint.json');
+        const plotpointMdPath = path.join(storyboardDir, 'plotpoint.md');
+        fs.writeFileSync(
+            plotpointJsonPath,
+            JSON.stringify(
+                {
+                    storyId,
+                    storyline: TEST_STORYLINE,
+                    chapterCount: 1,
+                    chapters: [{ number: '1', title: 'Existing Chapter', plotpoints: ['Existing plot'] }],
+                    status: 'completed',
+                    createdAt: '2026-08-01T00:00:00Z'
+                },
+                null,
+                2
+            ),
+            'utf-8'
+        );
+        fs.writeFileSync(plotpointMdPath, 'original markdown bytes', 'utf-8');
+        const beforeJson = fs.readFileSync(plotpointJsonPath, 'utf-8');
+        const beforeMd = fs.readFileSync(plotpointMdPath, 'utf-8');
+        const format = pinCreateClient(() =>
+            Promise.resolve({
+                response: {
+                    chapters: [{ number: '2', title: 'x'.repeat(256), plotpoints: ['New plot'] }]
+                }
+            })
+        );
+
+        await expect(
+            appendStoryChapters({ storyId, chapterCount: 1, root: projectRoot })
+        ).rejects.toThrow('append: chapter title must be 255 characters or fewer');
+
+        expect(format).toHaveBeenCalledTimes(1);
+        expect(fs.readFileSync(plotpointJsonPath, 'utf-8')).toBe(beforeJson);
+        expect(fs.readFileSync(plotpointMdPath, 'utf-8')).toBe(beforeMd);
+    });
 
     // ── Resume request (the dashboard's ▶ resume action) ──────────────────
     // POST { resume: { chapterCount? } } against an EXISTING storyId continues
@@ -2174,6 +2354,101 @@ describe('generationCreateNewStory', () => {
         expect(finalMeta.chapters).toEqual([
             { number: '1', title: 'Kept Opening', plotpoints: plotpointsFor('Kept A') },
             { number: '2', title: 'Resumed Chapter 2', plotpoints: plotpointsFor('Resumed plot 2'), model: 'local/basalt' }
+        ]);
+    }, 30000);
+
+    it('regenerates a legacy chapter whose stored title is overlong', async () => {
+        const storyId = `test-resume-legacy-title-${Date.now()}`;
+        const legacyChapter = {
+            number: '1',
+            title: 'x'.repeat(256),
+            plotpoints: plotpointsFor('Legacy plot')
+        };
+        const { plotpointJsonPath } = seedInterruptedStory(storyId, {
+            storyId,
+            storyName: 'S'.repeat(256),
+            chapterCount: 1,
+            status: 'failed',
+            chapters: [legacyChapter]
+        });
+        const { format } = pinResumeClient();
+
+        const result = await generationCreateNewStory(mockContext, createMockParameters(storyId, { resume: {} }), {
+            root: projectRoot
+        });
+        expect(result.status).toBe(200);
+        expect(result.response).toEqual({ storyId, resumed: 1, chapterCount: 1 });
+        await vi.waitFor(() => {
+            expect(JSON.parse(fs.readFileSync(plotpointJsonPath, 'utf-8')).status).toBe('completed');
+        });
+
+        expect(format).toHaveBeenCalledTimes(1);
+        const finalMeta = JSON.parse(fs.readFileSync(plotpointJsonPath, 'utf-8'));
+        expect(finalMeta.chapters[0].title).toBe('Resumed Chapter 1');
+        expect(finalMeta.storyName).toBe(storyId.slice(0, 8));
+    }, 30000);
+
+    it('retries an overlong resume response and accepts a valid retry', async () => {
+        const storyId = `test-resume-title-retry-${Date.now()}`;
+        const { plotpointJsonPath } = seedInterruptedStory(storyId, {
+            storyId,
+            chapterCount: 1,
+            status: 'generating',
+            chapters: []
+        });
+        const { format } = pinResumeClient();
+        const plotpoints = plotpointsFor('Resume retry plot');
+        let calls = 0;
+        format.mockImplementation(() => {
+            calls++;
+            return Promise.resolve({
+                response: { title: calls === 1 ? 'x'.repeat(256) : 'Recovered Resume', plotpoints }
+            });
+        });
+
+        await generationCreateNewStory(mockContext, createMockParameters(storyId, { resume: {} }), {
+            root: projectRoot
+        });
+        await vi.waitFor(() => {
+            expect(JSON.parse(fs.readFileSync(plotpointJsonPath, 'utf-8')).status).toBe('completed');
+        });
+
+        expect(format).toHaveBeenCalledTimes(2);
+        expect(JSON.parse(fs.readFileSync(plotpointJsonPath, 'utf-8')).chapters[0]).toEqual({
+            number: '1',
+            title: 'Recovered Resume',
+            plotpoints,
+            model: 'local/basalt'
+        });
+    }, 30000);
+
+    it('stores a safe title and title-specific reason when resume titles stay overlong', async () => {
+        const storyId = `test-resume-title-failure-${Date.now()}`;
+        const plotpoints = plotpointsFor('Broken resume plot');
+        const { plotpointJsonPath } = seedInterruptedStory(storyId, {
+            storyId,
+            chapterCount: 1,
+            status: 'generating',
+            chapters: []
+        });
+        const { format } = pinResumeClient({ 0: { title: 'x'.repeat(256), plotpoints } });
+
+        await generationCreateNewStory(mockContext, createMockParameters(storyId, { resume: {} }), {
+            root: projectRoot
+        });
+        await vi.waitFor(() => {
+            expect(JSON.parse(fs.readFileSync(plotpointJsonPath, 'utf-8')).status).toBe('failed');
+        });
+
+        expect(format).toHaveBeenCalledTimes(4);
+        const finalMeta = JSON.parse(fs.readFileSync(plotpointJsonPath, 'utf-8'));
+        expect(finalMeta.validation).toEqual({
+            valid: false,
+            reason: 'resume: chapter 1 title exceeds 255 characters',
+            attempt: 3
+        });
+        expect(finalMeta.chapters).toEqual([
+            { number: '1', title: 'Chapter 1', plotpoints, model: 'local/basalt' }
         ]);
     }, 30000);
 

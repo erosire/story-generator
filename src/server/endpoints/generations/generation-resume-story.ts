@@ -86,6 +86,7 @@ import {
 // Abort signal from the job registry — a user-requested Terminate (PATCH
 // abortJob) must stop this background flow at its next checkpoint boundary.
 import { isStoryAborted } from './generation-job-registry';
+import { isTitleTooLong, MAX_TITLE_LENGTH, safeChapterTitle, safeStoryName } from '../../../titleValidation';
 
 export type ResumeStoryChaptersOptions = {
     storyId: string;
@@ -123,6 +124,9 @@ export type ResumableStoryState = {
  */
 const isChapterPlotlineComplete = (chapter: any): boolean => {
     if (!chapter || !Array.isArray(chapter.plotpoints)) return false;
+    // Legacy overlong titles are invalid plotline entries and must be
+    // regenerated; missing and empty titles retain their previous semantics.
+    if (isTitleTooLong(chapter.title)) return false;
     if (chapter.plotpoints.length < MIN_PLOTPOINTS_PER_CHAPTER) return false;
     for (const plotpoint of chapter.plotpoints) {
         for (const pattern of REFUSAL_PATTERNS) {
@@ -238,18 +242,19 @@ export const resumeStoryPlotlines = async (options: ResumeStoryChaptersOptions) 
 
     // Rewrite plotpoint.json + plotpoint.md from the CURRENT accumulated
     // outline (create's writePlotpointFile convention). Spreading `meta`
-    // preserves storyline/storyName/chapterCompleted/createdAt — only the
-    // chapter list, target count, status and validation record move.
+    // preserves storyline/chapterCompleted/createdAt and sanitizes any legacy
+    // storyName — only the chapter list, target count, status and validation move.
     const writeProgress = (validation: Record<string, unknown>, status: string) => {
         if (storyFailed) return;
         assertStoryExists();
         const plotpointJson = {
             ...meta,
             storyId,
+            ...(meta.storyName ? { storyName: safeStoryName(meta.storyName, storyId) } : {}),
             chapterCount: target,
-            chapters: chapters.map(({ number, title, plotpoints, model: chapterModel }) => ({
+            chapters: chapters.map(({ number, title, plotpoints, model: chapterModel }, index) => ({
                 number,
-                title,
+                title: safeChapterTitle(title, number || index + 1),
                 plotpoints: Array.isArray(plotpoints) ? plotpoints : [],
                 ...(chapterModel ? { model: chapterModel } : {})
             })),
@@ -258,7 +263,10 @@ export const resumeStoryPlotlines = async (options: ResumeStoryChaptersOptions) 
         };
         fs.writeFileSync(plotpointJsonPath, JSON.stringify(plotpointJson, null, 2), 'utf-8');
         const mdContent = chapters
-            .map((ch) => `> ${ch.number}: ${ch.title}\n\n${ch.plotpoints.map((p) => `- ${p}`).join('\n')}`)
+            .map((ch, index) => {
+                const title = safeChapterTitle(ch.title, ch.number || index + 1);
+                return `> ${ch.number}: ${title}\n\n${ch.plotpoints.map((p) => `- ${p}`).join('\n')}`;
+            })
             .join('\n\n---\n\n');
         fs.writeFileSync(plotpointMdPath, mdContent, 'utf-8');
     };
@@ -272,10 +280,11 @@ export const resumeStoryPlotlines = async (options: ResumeStoryChaptersOptions) 
         const plotpointJson = {
             ...meta,
             storyId,
+            ...(meta.storyName ? { storyName: safeStoryName(meta.storyName, storyId) } : {}),
             chapterCount: target,
-            chapters: chapters.map(({ number, title, plotpoints, model: chapterModel }) => ({
+            chapters: chapters.map(({ number, title, plotpoints, model: chapterModel }, index) => ({
                 number,
-                title,
+                title: safeChapterTitle(title, number || index + 1),
                 plotpoints: Array.isArray(plotpoints) ? plotpoints : [],
                 ...(chapterModel ? { model: chapterModel } : {})
             })),
@@ -316,7 +325,11 @@ export const resumeStoryPlotlines = async (options: ResumeStoryChaptersOptions) 
             for (let r = revisions.length - 1; r >= 0; r--) {
                 const rev = revisions[r];
                 if (rev && typeof rev.content === 'string' && rev.content.length > 0) {
-                    const chapterTitle = payload!.title ?? `Chapter ${i + 1}`;
+                    const storedChapterNumber = String(payload!.chapterNumber || completeChapters[i]?.number || i + 1);
+                    const chapterTitle = safeChapterTitle(
+                        payload!.title ?? `Chapter ${storedChapterNumber}`,
+                        storedChapterNumber
+                    );
                     appending[i] = `## ${chapterTitle}\n\n${rev.content}`;
                     break;
                 }
@@ -330,7 +343,10 @@ export const resumeStoryPlotlines = async (options: ResumeStoryChaptersOptions) 
     // committed to the conversation as an assistant tool_call so the next
     // chapter's request sees the regenerated chapters 1..N of this run.
     const chapterPlotpointSchema = Type.Object({
-        title: Type.String({ description: 'the title of the chapter without the chapter number' }),
+        title: Type.String({
+            maxLength: MAX_TITLE_LENGTH,
+            description: 'the title of the chapter without the chapter number'
+        }),
         plotpoints: Type.Array(Type.String(), {
             description:
                 'each entry describes the important events and dialogues that happens in the chapter. Must be in simple and concise dot points'
@@ -371,6 +387,13 @@ export const resumeStoryPlotlines = async (options: ResumeStoryChaptersOptions) 
                 // issuing LLM calls the user explicitly cancelled.
                 if (isStoryAborted(storyId)) throw err;
                 chapterFailureReason = err instanceof Error ? err.message : String(err);
+                const normalizedReason = chapterFailureReason.toLowerCase();
+                if (
+                    chapterFailureReason.includes(String(MAX_TITLE_LENGTH)) &&
+                    (normalizedReason.includes('title') || normalizedReason.includes('maxlength') || normalizedReason.includes('length'))
+                ) {
+                    chapterFailureReason = `chapter ${chapterLabel} title exceeds ${MAX_TITLE_LENGTH} characters`;
+                }
                 console.error(
                     `[RESUME] Chapter ${chapterLabel} call failed ` +
                         `(attempt ${chapterAttempt + 1}/${MAX_PLOT_ATTEMPTS + 1}): ${chapterFailureReason}. Retrying identical request...`
@@ -388,8 +411,21 @@ export const resumeStoryPlotlines = async (options: ResumeStoryChaptersOptions) 
             };
 
             // Preserve the latest attempt in the chapter's slot so a terminal
-            // failure keeps the broken chapter inspectable (create parity).
-            chapters[chapterIndex] = normalized;
+            // failure keeps the broken chapter inspectable (create parity),
+            // while replacing an overlong title with the Chapter N fallback.
+            chapters[chapterIndex] = {
+                ...normalized,
+                title: safeChapterTitle(normalized.title, chapterLabel)
+            };
+
+            if (isTitleTooLong(normalized.title)) {
+                chapterFailureReason = `chapter ${chapterLabel} title exceeds ${MAX_TITLE_LENGTH} characters`;
+                console.error(
+                    `[RESUME] Chapter ${chapterLabel} plotpoint validation failed ` +
+                        `(attempt ${chapterAttempt + 1}/${MAX_PLOT_ATTEMPTS + 1}): ${chapterFailureReason}. Retrying identical request...`
+                );
+                continue;
+            }
 
             if (!isChapterPlotlineComplete(normalized)) {
                 chapterFailureReason =

@@ -32,6 +32,7 @@ import { forkStory } from './generation-fork-story';
 import { appendStoryChapters, validateAppendableStory } from './generation-append-story';
 import { resumeStoryPlotlines, validateResumableStory } from './generation-resume-story';
 import { acquireStoryJob, isStoryAborted, releaseStoryJob } from './generation-job-registry';
+import { isTitleTooLong, MAX_TITLE_LENGTH, safeChapterTitle } from '../../../titleValidation';
 
 // Generate the story in the background
 const generateStory = async (options: {
@@ -209,7 +210,9 @@ const generateStory = async (options: {
         // known by position (chapterIndex), so the number is assigned here.
         const partialChapter = {
             number: String(chapterIndex + 1),
-            title: String(parsed.title ?? ''),
+            // A partial model title is never a valid persisted title when it
+            // exceeds the shared limit; keep its plotpoints but use Chapter N.
+            title: safeChapterTitle(String(parsed.title ?? ''), chapterIndex + 1),
             plotpoints: Array.isArray(parsed.plotpoints) ? parsed.plotpoints : [],
             model
         };
@@ -230,7 +233,10 @@ const generateStory = async (options: {
             storyName,
             storyline,
             chapterCount,
-            chapters: visibleChapters,
+            chapters: visibleChapters.map((chapter, index) => ({
+                ...chapter,
+                title: safeChapterTitle(chapter.title, chapter.number || index + 1)
+            })),
             status: 'generating',
             createdAt
         };
@@ -377,9 +383,11 @@ const generateStory = async (options: {
             storyName,
             storyline,
             chapterCount,
-            chapters: chapters.map(({ number, title, plotpoints, model: chapterModel }) => ({
+            chapters: chapters.map(({ number, title, plotpoints, model: chapterModel }, index) => ({
                 number,
-                title,
+                // Terminal failures preserve the broken plotpoints but never
+                // persist its overlong title.
+                title: safeChapterTitle(title, number || index + 1),
                 plotpoints: Array.isArray(plotpoints) ? plotpoints : [],
                 ...(chapterModel ? { model: chapterModel } : {})
             })),
@@ -440,9 +448,9 @@ const generateStory = async (options: {
             storyName,
             storyline,
             chapterCount,
-            chapters: chapters.map(({ number, title, plotpoints, model: chapterModel }) => ({
+            chapters: chapters.map(({ number, title, plotpoints, model: chapterModel }, index) => ({
                 number,
-                title,
+                title: safeChapterTitle(title, number || index + 1),
                 plotpoints: Array.isArray(plotpoints) ? plotpoints : [],
                 ...(chapterModel ? { model: chapterModel } : {})
             })),
@@ -458,7 +466,7 @@ const generateStory = async (options: {
         const content = rawChapters
             .map((ch) => {
                 const num = ch.number ?? ch.chapter_number ?? ch.chapterNumber ?? ch.id ?? '?';
-                const title = ch.title ?? ch.chapter_title ?? ch.chapterTitle ?? '?';
+                const title = safeChapterTitle(ch.title ?? ch.chapter_title ?? ch.chapterTitle ?? '?', num);
                 const plots = ch.plotpoints ?? ch.plot_points ?? ch.outlines ?? [];
                 const points = Array.isArray(plots) ? plots.map((p: any) => `- ${p}`).join('\n') : '(missing)';
                 return `> ${num}: ${title}\n\n${points}`;
@@ -493,7 +501,10 @@ const generateStory = async (options: {
     // assigns the number itself (chapterLabel) — asking the model to echo a
     // number would only invite off-by-one drift.
     const chapterPlotpointSchema = Type.Object({
-        title: Type.String({ description: 'the title of the chapter without the chapter number' }),
+        title: Type.String({
+            maxLength: MAX_TITLE_LENGTH,
+            description: 'the title of the chapter without the chapter number'
+        }),
         plotpoints: Type.Array(Type.String(), {
             description:
                 'List of plotpoints. Each entry summarises the important events and dialogues that happens in the chapter. Must be in simple and concise dot points'
@@ -548,6 +559,13 @@ const generateStory = async (options: {
                 if (isStoryAborted(storyId)) throw err;
                 // Any other failure retries the identical payload in place.
                 chapterFailureReason = reason;
+                const normalizedReason = reason.toLowerCase();
+                if (
+                    reason.includes(String(MAX_TITLE_LENGTH)) &&
+                    (normalizedReason.includes('title') || normalizedReason.includes('maxlength') || normalizedReason.includes('length'))
+                ) {
+                    chapterFailureReason = `chapter ${chapterLabel} title exceeds ${MAX_TITLE_LENGTH} characters`;
+                }
                 console.error(
                     `[PLOTPOINT] Chapter ${chapterLabel} call failed ` +
                         `(attempt ${chapterAttempt + 1}/${MAX_PLOT_ATTEMPTS + 1}): ${reason}. Retrying identical request...`
@@ -572,16 +590,28 @@ const generateStory = async (options: {
                 model
             };
 
-            // Preserve the latest attempt (accepted or not) under the chapter's
-            // slot so a terminal failure keeps the broken chapter inspectable in
-            // the failed plotpoint.json — the old flow did the same with the
-            // last invalid whole-outline response.
-            chapters[chapterIndex] = normalized;
+            // Preserve the latest attempt under the chapter's slot so a terminal
+            // failure keeps its plotpoints inspectable. Sanitize immediately so
+            // even an overlong broken attempt cannot reach a plotpoint write.
+            chapters[chapterIndex] = {
+                ...normalized,
+                title: safeChapterTitle(normalized.title, chapterLabel)
+            };
 
             // Per-chapter validation, sharing this retry budget — the retry
             // itself is the identical request above, not a corrective prompt.
-            //
-            // Refusal phrases are checked FIRST: a refusal is a content-level
+            // Validate the raw normalized title before storing it as accepted;
+            // the sanitized slot above is only for failed-attempt persistence.
+            if (isTitleTooLong(normalized.title)) {
+                chapterFailureReason = `chapter ${chapterLabel} title exceeds ${MAX_TITLE_LENGTH} characters`;
+                console.error(
+                    `Chapter ${chapterLabel} plotpoint validation failed ` +
+                        `(attempt ${chapterAttempt + 1}/${MAX_PLOT_ATTEMPTS + 1}): ${chapterFailureReason}. Retrying identical request...`
+                );
+                continue;
+            }
+
+            // Refusal phrases are checked next: a refusal is a content-level
             // rejection and must keep its distinct terminal failure reason
             // even when the refusing response also falls short of the minimum
             // plotpoint count.

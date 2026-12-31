@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { asHandlerMethod } from '@underload/service';
 import { resolveStoryboardDir } from './story-utils';
+import { safeChapterTitle, safeStoryName } from '../../../titleValidation';
 
 export const generationGetStoryData = asHandlerMethod(async (_, parameters, variables) => {
     const { root: projectRoot } = variables;
@@ -63,7 +64,9 @@ export const generationGetStoryData = asHandlerMethod(async (_, parameters, vari
             // Extract story metadata (storyName, storyline, chapterCount, createdAt) from the same file
             if (plotpointData.storyline || plotpointData.chapterCount || plotpointData.createdAt) {
                 meta = {
-                    ...(plotpointData.storyName ? { storyName: plotpointData.storyName } : {}),
+                    ...(plotpointData.storyName
+                        ? { storyName: safeStoryName(plotpointData.storyName, storyId) }
+                        : {}),
                     storyline: plotpointData.storyline ?? '',
                     chapterCount: plotpointData.chapterCount ?? 0,
                     createdAt: plotpointData.createdAt ?? '',
@@ -137,7 +140,9 @@ export const generationGetStoryData = asHandlerMethod(async (_, parameters, vari
         return {
             chapterNumber: ch.number,
             chapterIndex: index,
-            title: ch.title,
+            // Read-time only: legacy malformed titles become Chapter N in the
+            // API response without mutating the stored plotpoint.json.
+            title: safeChapterTitle(ch.title, ch.number || index + 1),
             plotpoints: Array.isArray(ch.plotpoints) ? ch.plotpoints : [],
             ...(typeof ch.model === 'string' ? { model: ch.model } : {}),
             expanded,

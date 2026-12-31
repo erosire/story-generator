@@ -599,6 +599,33 @@ describe('generationListStories', { timeout: 30_000 }, () => {
         expect(result.response.jobs.find((j: any) => j.storyId === storyId)).toBeUndefined();
     });
 
+    it('returns a safe storyName fallback for legacy overlong metadata', async () => {
+        const storyId = `test-list-story-name-length-${Date.now()}`;
+        createdStoryIds.push(storyId);
+        const dir = getStoryboardDir(storyId);
+        fs.mkdirSync(dir, { recursive: true });
+        const overlongStoryName = 'S'.repeat(256);
+        const plotpointPath = path.join(dir, 'plotpoint.json');
+        fs.writeFileSync(
+            plotpointPath,
+            JSON.stringify({
+                storyId,
+                storyName: overlongStoryName,
+                storyline: 'Legacy storyline',
+                chapterCount: 1,
+                chapterCompleted: 0,
+                chapters: [],
+                createdAt: '2026-08-20T00:00:00.000Z'
+            }),
+            'utf-8'
+        );
+
+        const result = await generationListStories(mockContext, createMockParameters(), { root: projectRoot });
+        const entry = result.response.stories.find((story: any) => story.storyId === storyId);
+        expect(entry.storyName).toBe(storyId.slice(0, 8));
+        expect(JSON.parse(fs.readFileSync(plotpointPath, 'utf-8')).storyName).toBe(overlongStoryName);
+    });
+
     // ── lastUpdatedDate (mtime staleness key) ──────────────────────────
 
     it('should bump lastUpdatedDate when plotpoint.json is rewritten', async () => {

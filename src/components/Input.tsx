@@ -78,16 +78,17 @@ type BaseFieldProps = {
     'data-testid'?: string;
 };
 
-// Single-line input.
-export type InputProps = BaseFieldProps;
+// Single-line input. maxLength is a native-input attribute, so it must be
+// forwarded through htmlInput rather than left on the MUI TextField wrapper.
+export type InputProps = BaseFieldProps & { maxLength?: number };
 
-export const Input: React.FC<InputProps> = ({ className, style, 'data-testid': testId, ...rest }) => (
+export const Input: React.FC<InputProps> = ({ className, style, 'data-testid': testId, maxLength, ...rest }) => (
     <TextField
         variant="outlined"
         fullWidth
         sx={{ ...FIELD_SX, ...INPUT_ELEMENT_SX }}
         slotProps={{
-            htmlInput: { 'data-testid': testId, className: className ?? 'sg-input', style }
+            htmlInput: { 'data-testid': testId, className: className ?? 'sg-input', style, maxLength }
         }}
         // MUI's TextField types its forwarded handlers against the wrapper
         // element; at runtime they attach to the native input. The union

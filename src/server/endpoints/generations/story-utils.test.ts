@@ -63,8 +63,12 @@ vi.mock('@runtime/data/prompts', () => ({
 }));
 
 import {
+    buildAppendingFromChapters,
+    buildStoryChapterTitleReplacements,
     countChapterWords,
+    decrementPlotpointChapterCompleted,
     expandChapter,
+    incrementPlotpointChapterCompleted,
     remapExpansionOperations,
     resolveStoryClientModel,
     writeChapterFiles,
@@ -152,6 +156,20 @@ describe('countChapterWords', () => {
     it('uses whitespace consistently across spaces, newlines, and tabs', () => {
         expect(countChapterWords('one two\n\nthree\tfour ')).toBe(4);
         expect(countChapterWords('')).toBe(0);
+    });
+});
+
+describe('buildAppendingFromChapters', () => {
+    it('uses sequential fallback numbers for legacy missing headers', () => {
+        expect(
+            buildAppendingFromChapters([
+                { title: 'Valid', plotpoints: ['plot'] },
+                { number: '', title: 'x'.repeat(256), plotpoints: ['next'] }
+            ])
+        ).toEqual([
+            `> 1: Valid${'\n'.repeat(6)}- plot`,
+            `> 2: Chapter 2${'\n'.repeat(6)}- next`
+        ]);
     });
 });
 
@@ -288,6 +306,59 @@ describe('expandChapter retry budget (MAX_EXPAND_ATTEMPTS)', () => {
 
         expect(format).toHaveBeenCalledTimes(1);
         expect(result).toEqual({ title: 'Long Chapter', content: longContent });
+    });
+
+    it('accepts a 255-character expansion title on the first call', async () => {
+        const title = 'T'.repeat(255);
+        const content = 'word '.repeat(150);
+        const { client, format } = createClient(() =>
+            Promise.resolve({ response: { title, content } })
+        );
+        const chapterDir = newChapterDir();
+
+        const result = await expandChapter({ ...baseOpts(chapterDir, 100), client });
+
+        expect(format).toHaveBeenCalledTimes(1);
+        expect(result).toEqual({ title, content });
+    });
+
+    it('retries an overlong expansion title and accepts the next valid response', async () => {
+        const content = 'word '.repeat(150);
+        let calls = 0;
+        const { client, format } = createClient(() => {
+            calls++;
+            return Promise.resolve({
+                response: {
+                    title: calls === 1 ? 'x'.repeat(256) : 'Recovered Chapter',
+                    content
+                }
+            });
+        });
+        const chapterDir = newChapterDir();
+
+        const result = await expandChapter({ ...baseOpts(chapterDir, 100), client });
+
+        expect(format).toHaveBeenCalledTimes(2);
+        expect(result).toEqual({ title: 'Recovered Chapter', content });
+        expect(fs.readFileSync(path.join(chapterDir, 'chapter-001.md'), 'utf-8')).toBe(
+            `## Recovered Chapter\n\n${content}`
+        );
+    });
+
+    it('exhausts the retry budget for persistent overlong titles and rolls back', async () => {
+        const { client, format } = createClient(() =>
+            Promise.resolve({ response: { title: 'x'.repeat(256), content: 'word '.repeat(150) } })
+        );
+        const chapterDir = newChapterDir();
+        seedChapterJson(chapterDir, []);
+
+        await expect(expandChapter({ ...baseOpts(chapterDir, 100), client })).rejects.toThrow(
+            'Chapter 1 title must be 255 characters or fewer'
+        );
+
+        expect(format).toHaveBeenCalledTimes(MAX_EXPAND_ATTEMPTS + 1);
+        expect(fs.existsSync(path.join(chapterDir, 'chapter-001.md'))).toBe(false);
+        expect(readChapterJson(chapterDir).revisions).toEqual([]);
     });
 
     it('records the operation model on progressive revisions and preserves it during finalization', async () => {
@@ -891,6 +962,219 @@ describe('expandChapter retry budget (MAX_EXPAND_ATTEMPTS)', () => {
             { content: 'legacy finalized body', wordCount: 0, model: 'local/legacy' }
         ]);
         expect(fs.readFileSync(markdownPath, 'utf-8')).toBe('## Legacy title\n\nlegacy finalized body');
+    });
+
+    it('sanitizes rollback JSON and markdown titles with the stored chapter number', async () => {
+        const chapterDir = newChapterDir();
+        const overlongTitle = 'x'.repeat(256);
+        seedChapterJson(
+            chapterDir,
+            [{ content: 'previous body', wordCount: 2, generationTimeMs: 10 }],
+            overlongTitle
+        );
+        const chapterJsonPath = path.join(chapterDir, 'chapter-001.json');
+        const payload = JSON.parse(fs.readFileSync(chapterJsonPath, 'utf-8'));
+        payload.chapterNumber = '17';
+        fs.writeFileSync(chapterJsonPath, JSON.stringify(payload, null, 2), 'utf-8');
+        const { client } = createClient(() => Promise.reject(new Error('failed')));
+
+        await expect(expandChapter({ ...baseOpts(chapterDir, 1), client })).rejects.toThrow(
+            'Chapter 1 expansion failed'
+        );
+
+        const rolledBack = readChapterJson(chapterDir);
+        expect(rolledBack.title).toBe('Chapter 17');
+        expect(JSON.stringify(rolledBack)).not.toContain(overlongTitle);
+        expect(fs.readFileSync(path.join(chapterDir, 'chapter-001.md'), 'utf-8')).toBe(
+            '## Chapter 17\n\nprevious body'
+        );
+    });
+
+    it('replaces plotpoint-only overlong titles in rollback context', async () => {
+        const chapterDir = newChapterDir();
+        const databaseDir = path.dirname(chapterDir);
+        const overlongTitle = 'p'.repeat(256);
+        fs.writeFileSync(
+            path.join(databaseDir, 'plotpoint.json'),
+            JSON.stringify({
+                storyId: 'test',
+                chapters: [{ number: '17', title: overlongTitle, plotpoints: ['plot'] }]
+            }),
+            'utf-8'
+        );
+        seedChapterJson(
+            chapterDir,
+            [{ content: 'previous body', wordCount: 2, generationTimeMs: 10 }],
+            'Valid payload'
+        );
+        const chapterJsonPath = path.join(chapterDir, 'chapter-001.json');
+        const payload = JSON.parse(fs.readFileSync(chapterJsonPath, 'utf-8'));
+        payload.chapterNumber = '17';
+        payload.context = {
+            request: `request ${overlongTitle}`,
+            appending: [`> 17: ${overlongTitle}`, 'ordinary prose']
+        };
+        fs.writeFileSync(chapterJsonPath, JSON.stringify(payload, null, 2), 'utf-8');
+        const { client } = createClient(() => Promise.reject(new Error('failed')));
+
+        await expect(
+            expandChapter({ ...baseOpts(chapterDir, 1), chapterNumber: '17', client })
+        ).rejects.toThrow('Chapter 17 expansion failed');
+
+        const rolledBack = readChapterJson(chapterDir);
+        expect(rolledBack.title).toBe('Valid payload');
+        expect(rolledBack.context).toEqual({
+            request: 'request Chapter 17',
+            appending: ['> 17: Chapter 17', 'ordinary prose']
+        });
+        expect(fs.readFileSync(path.join(chapterDir, 'chapter-001.md'), 'utf-8')).toBe(
+            '## Valid payload\n\nprevious body'
+        );
+    });
+
+    it('sanitizes an overlong progressive title in chapter markdown', async () => {
+        const chapterDir = newChapterDir();
+        let progressiveMarkdown = '';
+        const { client } = createClient(async (config: any) => {
+            await config.onUpdate?.(
+                JSON.stringify({ title: 'x'.repeat(256), content: 'progressive body' })
+            );
+            progressiveMarkdown = fs.readFileSync(path.join(chapterDir, 'chapter-001.md'), 'utf-8');
+            return { response: { title: 'Final Chapter', content: 'final body' } };
+        });
+
+        const result = await expandChapter({ ...baseOpts(chapterDir, 1), client });
+
+        expect(progressiveMarkdown).toBe('## Chapter 1\n\nprogressive body');
+        expect(result).toEqual({ title: 'Final Chapter', content: 'final body' });
+    });
+
+    it('sanitizes an overlong title in the defensive final chapter writer', () => {
+        const chapterDir = newChapterDir();
+        seedChapterJson(chapterDir, []);
+
+        writeChapterFiles({
+            chapterDir,
+            chapterIndex: 0,
+            storyId: 'test',
+            storyline: 'storyline',
+            chapterCount: 1,
+            chapterNumber: '1',
+            plotpoints: ['plot'],
+            contextAppending: ['context'],
+            request: 'request',
+            result: { title: 'x'.repeat(256), content: 'final body' },
+            generationTimeMs: 10
+        });
+
+        expect(readChapterJson(chapterDir).title).toBe('Chapter 1');
+        expect(fs.readFileSync(path.join(chapterDir, 'chapter-001.md'), 'utf-8')).toBe(
+            '## Chapter 1\n\nfinal body'
+        );
+    });
+
+    it('sanitizes legacy storyName on increment and decrement counter writes', () => {
+        const chapterDir = newChapterDir();
+        const databaseDir = path.dirname(chapterDir);
+        const plotpointPath = path.join(databaseDir, 'plotpoint.json');
+        const overlongStoryName = 's'.repeat(256);
+        const overlongChapterTitle = 'c'.repeat(256);
+        const base = {
+            storyId: 'abcdefgh-rest',
+            storyName: overlongStoryName,
+            storyline: 'storyline',
+            chapterCompleted: 1,
+            chapters: [
+                { number: '17', title: 'Valid', plotpoints: ['plot'] },
+                { number: '2', title: overlongChapterTitle, plotpoints: ['next'] }
+            ]
+        };
+        const safeChapters = [
+            { number: '17', title: 'Valid', plotpoints: ['plot'] },
+            { number: '2', title: 'Chapter 2', plotpoints: ['next'] }
+        ];
+        fs.writeFileSync(plotpointPath, JSON.stringify(base, null, 2), 'utf-8');
+
+        incrementPlotpointChapterCompleted(databaseDir);
+        expect(JSON.parse(fs.readFileSync(plotpointPath, 'utf-8'))).toEqual({
+            ...base,
+            storyName: 'abcdefgh',
+            chapterCompleted: 2,
+            chapters: safeChapters
+        });
+
+        fs.writeFileSync(plotpointPath, JSON.stringify({ ...base, chapterCompleted: 2 }, null, 2), 'utf-8');
+        decrementPlotpointChapterCompleted(databaseDir);
+        expect(JSON.parse(fs.readFileSync(plotpointPath, 'utf-8'))).toEqual({
+            ...base,
+            storyName: 'abcdefgh',
+            chapterCompleted: 1,
+            chapters: safeChapters
+        });
+
+        const normal = { ...base, storyName: 'Normal story', chapterCompleted: 1 };
+        fs.writeFileSync(plotpointPath, JSON.stringify(normal, null, 2), 'utf-8');
+        incrementPlotpointChapterCompleted(databaseDir);
+        expect(JSON.parse(fs.readFileSync(plotpointPath, 'utf-8')).storyName).toBe('Normal story');
+        fs.writeFileSync(plotpointPath, JSON.stringify({ ...normal, chapterCompleted: 2 }, null, 2), 'utf-8');
+        decrementPlotpointChapterCompleted(databaseDir);
+        expect(JSON.parse(fs.readFileSync(plotpointPath, 'utf-8')).storyName).toBe('Normal story');
+    });
+});
+
+describe('buildStoryChapterTitleReplacements', () => {
+    beforeEach(() => {
+        tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'story-utils-title-map-test-'));
+    });
+
+    afterEach(() => {
+        fs.rmSync(tempRoot, { recursive: true, force: true });
+    });
+
+    it('registers payload and plotpoint titles with independent chapter numbers', () => {
+        const chapterDir = newChapterDir();
+        const databaseDir = path.dirname(chapterDir);
+        const payloadTitle = 'p'.repeat(256);
+        const plotpointTitle = 'q'.repeat(256);
+        fs.writeFileSync(
+            path.join(databaseDir, 'plotpoint.json'),
+            JSON.stringify({ chapters: [{ number: '1', title: plotpointTitle, plotpoints: [] }] }),
+            'utf-8'
+        );
+        fs.writeFileSync(
+            path.join(chapterDir, 'chapter-001.json'),
+            JSON.stringify({ chapterNumber: '17', title: payloadTitle }),
+            'utf-8'
+        );
+
+        const replacements = buildStoryChapterTitleReplacements(databaseDir, chapterDir);
+        expect(Object.fromEntries(replacements)).toEqual({
+            [payloadTitle]: 'Chapter 17',
+            [plotpointTitle]: 'Chapter 1'
+        });
+    });
+
+    it('falls back to the stored plotpoint number when payload chapterNumber is missing', () => {
+        const chapterDir = newChapterDir();
+        const databaseDir = path.dirname(chapterDir);
+        const payloadTitle = 'p'.repeat(256);
+        const plotpointTitle = 'q'.repeat(256);
+        fs.writeFileSync(
+            path.join(databaseDir, 'plotpoint.json'),
+            JSON.stringify({ chapters: [{ number: '17', title: plotpointTitle, plotpoints: [] }] }),
+            'utf-8'
+        );
+        fs.writeFileSync(
+            path.join(chapterDir, 'chapter-001.json'),
+            JSON.stringify({ title: payloadTitle }),
+            'utf-8'
+        );
+
+        const replacements = buildStoryChapterTitleReplacements(databaseDir, chapterDir);
+        expect(Object.fromEntries(replacements)).toEqual({
+            [payloadTitle]: 'Chapter 17',
+            [plotpointTitle]: 'Chapter 17'
+        });
     });
 });
 

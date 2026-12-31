@@ -24,7 +24,8 @@
 //     chapter list (10 existing + 3 appended = 13 chapters), chapter numbers
 //     are renumbered sequentially, chapterCount becomes the new total, and
 //     plotpoint.md gains the new entries. The original stories fields
-//     (storyline/storyName/chapterCompleted/status/createdAt) are untouched.
+//     (storyline/chapterCompleted/status/createdAt) are untouched; legacy
+//     overlong storyName values use the safe storyId fallback.
 //   - No chapter-XXX.json payload is written here. Payloads are owned by
 //     each chapter's own expansion (PATCH expandChapterIndex,
 //     generation-update-chapter.ts), which writes its skeleton at expansion
@@ -58,6 +59,7 @@ import {
 // Abort signal from the job registry — a user-requested Terminate (PATCH
 // abortJob) must stop this background flow at its next checkpoint boundary.
 import { isStoryAborted } from './generation-job-registry';
+import { isTitleTooLong, MAX_TITLE_LENGTH, safeChapterTitle, safeStoryName } from '../../../titleValidation';
 
 export type AppendStoryChaptersOptions = {
     storyId: string;
@@ -127,7 +129,17 @@ export const appendStoryChapters = async (options: AppendStoryChaptersOptions) =
     // story deleted between handler validation and background start fails fast.
     const { databaseDir, meta } = validateAppendableStory(projectRoot, storyId);
     const storyline = meta.storyline;
-    const existingChapters: Array<{ number: string; title: string; plotpoints: string[]; model?: string }> = meta.chapters;
+    // Sanitize legacy titles in memory for context and any successful append
+    // write. A generated-title failure still throws before touching disk, so
+    // the original plotpoint files remain byte-identical.
+    const existingChapters: Array<{ number: string; title: string; plotpoints: string[]; model?: string }> =
+        meta.chapters.map((chapter: any, index: number) => ({
+            ...chapter,
+            title: safeChapterTitle(chapter?.title, chapter?.number || index + 1)
+        }));
+    const legacyTitlesSanitized = existingChapters.some(
+        (chapter, index) => chapter.title !== meta.chapters[index]?.title
+    );
     const existingCount = existingChapters.length;
 
     // Read-only path into the chapter folder — the priming pass below reads
@@ -173,7 +185,11 @@ export const appendStoryChapters = async (options: AppendStoryChaptersOptions) =
         for (let r = revisions.length - 1; r >= 0; r--) {
             const rev = revisions[r];
             if (rev && typeof rev.content === 'string' && rev.content.length > 0) {
-                const chapterTitle = payload!.title ?? `Chapter ${i + 1}`;
+                const storedChapterNumber = String(payload!.chapterNumber || existingChapters[i]?.number || i + 1);
+                const chapterTitle = safeChapterTitle(
+                    payload!.title ?? `Chapter ${storedChapterNumber}`,
+                    storedChapterNumber
+                );
                 appending[i] = `## ${chapterTitle}\n\n${rev.content}`;
                 break;
             }
@@ -198,19 +214,35 @@ export const appendStoryChapters = async (options: AppendStoryChaptersOptions) =
     // Single structured call. Stall/retry plumbing deliberately stays in the
     // create path (generation-create-new-story.ts) — a failed append leaves
     // the story untouched, and the user can simply re-open the dialog.
-    const result = await callStructured(client, {
-        request,
-        response: Type.Object({
-            chapters: Type.Array(
-                Type.Object({
-                    number: Type.String({ description: 'the chapter number' }),
-                    title: Type.String({ description: 'the title of the chapter' }),
-                    plotpoints: Type.Array(Type.String(), { description: 'the detailed plotpoints of the chapter' })
-                }),
-                { description: 'a list of NEW chapter plotpoints to append' }
-            )
-        })
-    });
+    let result: any;
+    try {
+        result = await callStructured(client, {
+            request,
+            response: Type.Object({
+                chapters: Type.Array(
+                    Type.Object({
+                        number: Type.String({ description: 'the chapter number' }),
+                        title: Type.String({
+                            maxLength: MAX_TITLE_LENGTH,
+                            description: 'the title of the chapter'
+                        }),
+                        plotpoints: Type.Array(Type.String(), { description: 'the detailed plotpoints of the chapter' })
+                    }),
+                    { description: 'a list of NEW chapter plotpoints to append' }
+                )
+            })
+        });
+    } catch (err) {
+        const reason = err instanceof Error ? err.message : String(err);
+        const normalizedReason = reason.toLowerCase();
+        if (
+            reason.includes(String(MAX_TITLE_LENGTH)) &&
+            (normalizedReason.includes('title') || normalizedReason.includes('maxlength') || normalizedReason.includes('length'))
+        ) {
+            throw new Error(`append: chapter title must be ${MAX_TITLE_LENGTH} characters or fewer`);
+        }
+        throw err;
+    }
 
     // callStructured resolves { response: { chapters } } (both client.format
     // and client.structure share that envelope — see the destructuring in
@@ -224,6 +256,13 @@ export const appendStoryChapters = async (options: AppendStoryChaptersOptions) =
               plotpoints: Array.isArray(ch?.plotpoints) ? ch.plotpoints : []
           }))
         : [];
+
+    // Mocks and non-validating clients bypass TypeBox, so enforce the schema's
+    // title limit explicitly before count validation, the empty-title fallback,
+    // or any write. An overlong title always has a clear validation error.
+    if (generatedChapters.some((chapter) => isTitleTooLong(chapter.title))) {
+        throw new Error(`append: chapter title must be ${MAX_TITLE_LENGTH} characters or fewer`);
+    }
 
     // Terminal validation: the exact requested count AND at least one
     // plotpoint per chapter. On failure NOTHING is written — the throw is
@@ -241,7 +280,7 @@ export const appendStoryChapters = async (options: AppendStoryChaptersOptions) =
     // Deterministic numbering regardless of whatever `number` the LLM echoed.
     const appendedChapters = generatedChapters.map((ch, i) => ({
         number: String(existingCount + i + 1),
-        title: ch.title || `Chapter ${existingCount + i + 1}`,
+        title: safeChapterTitle(ch.title || `Chapter ${existingCount + i + 1}`, existingCount + i + 1),
         plotpoints: ch.plotpoints,
         // Only newly generated chapters receive this operation's model;
         // existingChapters are spread through untouched below.
@@ -251,12 +290,13 @@ export const appendStoryChapters = async (options: AppendStoryChaptersOptions) =
     const totalChapterCount = existingCount + chapterCount;
 
     // Rewrite plotpoint.json — the single source of truth. Spreading `meta`
-    // preserves storyline/storyName/chapterCompleted/status/validation/createdAt;
-    // only the chapter list and total count change (10 existing + 3 appended = 13).
+    // preserves storyline/chapterCompleted/status/validation/createdAt and
+    // sanitizes any legacy storyName; only the chapter list/count change.
     const plotpointJsonPath = path.join(databaseDir, 'plotpoint.json');
     const updatedMeta = {
         ...meta,
         storyId,
+        ...(meta.storyName ? { storyName: safeStoryName(meta.storyName, storyId) } : {}),
         chapters: allChapters,
         chapterCount: totalChapterCount
     };
@@ -269,7 +309,19 @@ export const appendStoryChapters = async (options: AppendStoryChaptersOptions) =
     const mdEntries = appendedChapters
         .map((ch) => `> ${ch.number}: ${ch.title}\n\n${ch.plotpoints.map((p) => `- ${p}`).join('\n')}`)
         .join('\n\n---\n\n');
-    const existingMd = fs.existsSync(plotpointMdPath) ? fs.readFileSync(plotpointMdPath, 'utf-8') : '';
+    const storedMd = fs.existsSync(plotpointMdPath) ? fs.readFileSync(plotpointMdPath, 'utf-8') : '';
+    // A markdown-only legacy title can exist even when plotpoint.json is valid.
+    // Detect overlong `> number: title` lines and rebuild from safe chapters;
+    // otherwise preserve the existing mirror byte-for-byte.
+    const hasOverlongMdTitle = storedMd.split(/\r?\n/).some((line) => {
+        const match = /^>\s*[^:]+:\s*(.*)$/.exec(line);
+        return Boolean(match && isTitleTooLong(match[1]));
+    });
+    const existingMd = legacyTitlesSanitized || hasOverlongMdTitle
+        ? existingChapters
+              .map((ch) => `> ${ch.number}: ${ch.title}\n\n${ch.plotpoints.map((p) => `- ${p}`).join('\n')}`)
+              .join('\n\n---\n\n')
+        : storedMd;
     fs.writeFileSync(plotpointMdPath, existingMd ? `${existingMd}\n\n---\n\n${mdEntries}` : mdEntries, 'utf-8');
 
     // ── Done ──────────────────────────────────────────────────────────────

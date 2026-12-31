@@ -178,6 +178,81 @@ describe('forkStory model provenance', () => {
         expect(sourceChapter.revisions).toEqual([forkSourceRevision]);
     });
 
+    it('sanitizes overlong legacy titles while preserving the source story', async () => {
+        const overlongTitle = 'x'.repeat(256);
+        const overlongStoryName = 'S'.repeat(256);
+        const sourcePlotpointPath = path.join(sourceDir, 'plotpoint.json');
+        const sourceMeta = JSON.parse(fs.readFileSync(sourcePlotpointPath, 'utf-8'));
+        sourceMeta.storyName = overlongStoryName;
+        sourceMeta.chapters[0].title = overlongTitle;
+        fs.writeFileSync(sourcePlotpointPath, JSON.stringify(sourceMeta, null, 2), 'utf-8');
+        const sourceChapterPath = path.join(sourceDir, 'chapter', 'chapter-001.json');
+        const sourcePayload = JSON.parse(fs.readFileSync(sourceChapterPath, 'utf-8'));
+        sourcePayload.title = overlongTitle;
+        sourcePayload.context.request = `> Expand the chapter "1: ${overlongTitle}"`;
+        sourcePayload.context.appending = [`> 1: ${overlongTitle}`];
+        fs.writeFileSync(sourceChapterPath, JSON.stringify(sourcePayload, null, 2), 'utf-8');
+        fs.writeFileSync(
+            path.join(sourceDir, 'chapter', 'chapter-001.md'),
+            `## ${overlongTitle}\n\nlegacy markdown`,
+            'utf-8'
+        );
+
+        await forkStory({
+            newStoryId: forkStoryId,
+            sourceStoryId,
+            chapterIndex: 1,
+            root: projectRoot,
+            clientId: 'local/fork'
+        });
+
+        const forkPlotpoint = JSON.parse(fs.readFileSync(path.join(forkDir, 'plotpoint.json'), 'utf-8'));
+        expect(forkPlotpoint.storyName).toBe(forkStoryId.slice(0, 8));
+        expect(forkPlotpoint.chapters.map((chapter: any) => chapter.title)).toEqual(['Chapter 1', 'Two']);
+        const copiedChapter = JSON.parse(
+            fs.readFileSync(path.join(forkDir, 'chapter', 'chapter-001.json'), 'utf-8')
+        );
+        expect(copiedChapter.title).toBe('Chapter 1');
+        expect(JSON.stringify(copiedChapter)).not.toContain(overlongTitle);
+        expect(fs.readFileSync(path.join(forkDir, 'chapter', 'chapter-001.md'), 'utf-8')).toBe(
+            '## Chapter 1\n\ncopied revision two'
+        );
+        const unchangedSource = JSON.parse(fs.readFileSync(sourcePlotpointPath, 'utf-8'));
+        expect(unchangedSource.chapters[0].title).toBe(overlongTitle);
+        expect(unchangedSource.storyName).toBe(overlongStoryName);
+    });
+
+    it('sanitizes a markdown-only overlong heading with the stored chapter number', async () => {
+        const overlongHeading = 'm'.repeat(256);
+        const sourcePlotpointPath = path.join(sourceDir, 'plotpoint.json');
+        const sourceMeta = JSON.parse(fs.readFileSync(sourcePlotpointPath, 'utf-8'));
+        sourceMeta.chapters[0].number = '17';
+        fs.writeFileSync(sourcePlotpointPath, JSON.stringify(sourceMeta, null, 2), 'utf-8');
+        const sourceChapterPath = path.join(sourceDir, 'chapter', 'chapter-001.json');
+        const sourcePayload = JSON.parse(fs.readFileSync(sourceChapterPath, 'utf-8'));
+        sourcePayload.chapterNumber = '17';
+        fs.writeFileSync(sourceChapterPath, JSON.stringify(sourcePayload, null, 2), 'utf-8');
+        fs.writeFileSync(
+            path.join(sourceDir, 'chapter', 'chapter-001.md'),
+            `## ${overlongHeading}\n\nmarkdown-only body`,
+            'utf-8'
+        );
+
+        await forkStory({
+            newStoryId: forkStoryId,
+            sourceStoryId,
+            chapterIndex: 1,
+            root: projectRoot,
+            clientId: 'local/fork'
+        });
+
+        expect(fs.readFileSync(path.join(forkDir, 'chapter', 'chapter-001.md'), 'utf-8')).toBe(
+            '## Chapter 17\n\nmarkdown-only body'
+        );
+        const forkPlotpoint = JSON.parse(fs.readFileSync(path.join(forkDir, 'plotpoint.json'), 'utf-8'));
+        expect(forkPlotpoint.chapters[0]).toMatchObject({ number: '17', title: 'One' });
+    });
+
     it('counts timestamp-less legacy finalized revisions without double-counting fork expansion', async () => {
         const sourceChapterDir = path.join(sourceDir, 'chapter');
         const firstChapterPath = path.join(sourceChapterDir, 'chapter-001.json');
@@ -251,5 +326,130 @@ describe('forkStory model provenance', () => {
                 model: 'local/fork'
             }
         ]);
+    });
+
+    it('sanitizes nested-only titles and replaces their unambiguous copied context', async () => {
+        const nestedTitle = 'nested-'.repeat(40);
+        const sourceChapterPath = path.join(sourceDir, 'chapter', 'chapter-001.json');
+        const sourcePayload = JSON.parse(fs.readFileSync(sourceChapterPath, 'utf-8'));
+        sourcePayload.result = { title: nestedTitle, content: 'legacy result body' };
+        sourcePayload.context.request = `request ${nestedTitle}`;
+        sourcePayload.context.appending = [`> 1: ${nestedTitle}`];
+        fs.writeFileSync(sourceChapterPath, JSON.stringify(sourcePayload, null, 2), 'utf-8');
+
+        await forkStory({
+            newStoryId: forkStoryId,
+            sourceStoryId,
+            chapterIndex: 1,
+            root: projectRoot,
+            clientId: 'local/fork'
+        });
+
+        const copiedChapter = JSON.parse(
+            fs.readFileSync(path.join(forkDir, 'chapter', 'chapter-001.json'), 'utf-8')
+        );
+        expect(copiedChapter.result).toEqual({ title: 'Chapter 1', content: 'legacy result body' });
+        expect(copiedChapter.context.request).toBe('request Chapter 1');
+        expect(copiedChapter.context.appending).toEqual(['> 1: Chapter 1']);
+    });
+
+    it('keeps payload and plotpoint fallback numbers independent', async () => {
+        const payloadTitle = 'p'.repeat(256);
+        const plotpointTitle = 'q'.repeat(256);
+        const sourcePlotpointPath = path.join(sourceDir, 'plotpoint.json');
+        const sourceMeta = JSON.parse(fs.readFileSync(sourcePlotpointPath, 'utf-8'));
+        sourceMeta.chapters[0].number = '1';
+        sourceMeta.chapters[0].title = plotpointTitle;
+        fs.writeFileSync(sourcePlotpointPath, JSON.stringify(sourceMeta, null, 2), 'utf-8');
+
+        const sourceChapterPath = path.join(sourceDir, 'chapter', 'chapter-001.json');
+        const sourcePayload = JSON.parse(fs.readFileSync(sourceChapterPath, 'utf-8'));
+        sourcePayload.chapterNumber = '17';
+        sourcePayload.title = payloadTitle;
+        sourcePayload.context.request = `payload ${payloadTitle}; plotpoint ${plotpointTitle}`;
+        sourcePayload.context.appending = [`> 17: ${payloadTitle}; > 1: ${plotpointTitle}`];
+        fs.writeFileSync(sourceChapterPath, JSON.stringify(sourcePayload, null, 2), 'utf-8');
+
+        await forkStory({
+            newStoryId: forkStoryId,
+            sourceStoryId,
+            chapterIndex: 1,
+            root: projectRoot,
+            clientId: 'local/fork'
+        });
+
+        const forkPlotpoint = JSON.parse(fs.readFileSync(path.join(forkDir, 'plotpoint.json'), 'utf-8'));
+        expect(forkPlotpoint.chapters[0].title).toBe('Chapter 1');
+        const copiedChapter = JSON.parse(
+            fs.readFileSync(path.join(forkDir, 'chapter', 'chapter-001.json'), 'utf-8')
+        );
+        expect(copiedChapter.title).toBe('Chapter 17');
+        expect(copiedChapter.context.request).toBe('payload Chapter 17; plotpoint Chapter 1');
+        expect(copiedChapter.context.appending).toEqual(['> 17: Chapter 17; > 1: Chapter 1']);
+    });
+
+    it('uses the plotpoint number for payload fallback when chapterNumber is missing', async () => {
+        const payloadTitle = 'p'.repeat(256);
+        const sourcePlotpointPath = path.join(sourceDir, 'plotpoint.json');
+        const sourceMeta = JSON.parse(fs.readFileSync(sourcePlotpointPath, 'utf-8'));
+        sourceMeta.chapters[0].number = '17';
+        fs.writeFileSync(sourcePlotpointPath, JSON.stringify(sourceMeta, null, 2), 'utf-8');
+
+        const sourceChapterPath = path.join(sourceDir, 'chapter', 'chapter-001.json');
+        const sourcePayload = JSON.parse(fs.readFileSync(sourceChapterPath, 'utf-8'));
+        delete sourcePayload.chapterNumber;
+        sourcePayload.title = payloadTitle;
+        sourcePayload.context.request = `request ${payloadTitle}`;
+        sourcePayload.context.appending = [`> 17: ${payloadTitle}`];
+        fs.writeFileSync(sourceChapterPath, JSON.stringify(sourcePayload, null, 2), 'utf-8');
+
+        await forkStory({
+            newStoryId: forkStoryId,
+            sourceStoryId,
+            chapterIndex: 1,
+            root: projectRoot,
+            clientId: 'local/fork'
+        });
+
+        const copiedChapter = JSON.parse(
+            fs.readFileSync(path.join(forkDir, 'chapter', 'chapter-001.json'), 'utf-8')
+        );
+        expect(copiedChapter.title).toBe('Chapter 17');
+        expect(copiedChapter.context.request).toBe('request Chapter 17');
+        expect(copiedChapter.context.appending).toEqual(['> 17: Chapter 17']);
+    });
+
+    it('does not cross-corrupt duplicate overlong titles in copied context', async () => {
+        const duplicateTitle = 'duplicate-'.repeat(30);
+        const sourcePlotpointPath = path.join(sourceDir, 'plotpoint.json');
+        const sourceMeta = JSON.parse(fs.readFileSync(sourcePlotpointPath, 'utf-8'));
+        sourceMeta.chapters[0].title = duplicateTitle;
+        sourceMeta.chapters[1].title = duplicateTitle;
+        fs.writeFileSync(sourcePlotpointPath, JSON.stringify(sourceMeta, null, 2), 'utf-8');
+
+        const sourceChapterDir = path.join(sourceDir, 'chapter');
+        for (const chapterIndex of [0, 1]) {
+            const chapterPath = path.join(sourceChapterDir, `chapter-${String(chapterIndex + 1).padStart(3, '0')}.json`);
+            const payload = JSON.parse(fs.readFileSync(chapterPath, 'utf-8'));
+            payload.title = duplicateTitle;
+            payload.context.request = `request ${duplicateTitle}`;
+            payload.context.appending = [`> ${chapterIndex + 1}: ${duplicateTitle}`];
+            fs.writeFileSync(chapterPath, JSON.stringify(payload, null, 2), 'utf-8');
+        }
+
+        await forkStory({
+            newStoryId: forkStoryId,
+            sourceStoryId,
+            chapterIndex: 1,
+            root: projectRoot,
+            clientId: 'local/fork'
+        });
+
+        const copiedChapter = JSON.parse(
+            fs.readFileSync(path.join(forkDir, 'chapter', 'chapter-001.json'), 'utf-8')
+        );
+        expect(copiedChapter.title).toBe('Chapter 1');
+        expect(copiedChapter.context.request).toBe(`request ${duplicateTitle}`);
+        expect(copiedChapter.context.appending).toEqual([`> 1: ${duplicateTitle}`]);
     });
 });

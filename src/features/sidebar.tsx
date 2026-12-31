@@ -120,6 +120,7 @@ import { useStoryStore } from '../context';
 import { fetchStoryList } from '../api';
 import { compareStoryRecency, mergeServerStoryList } from '../context/store';
 import { Badge } from '../components';
+import { safeStoryName } from '../titleValidation';
 
 // How often to auto-refresh the story list from the server when the dashboard
 // looks idle (30 seconds).
@@ -842,7 +843,7 @@ export const StorySidebar: React.FC = React.memo(() => {
                                 {/* Row 1: the title alone (the "x" delete control
                                     is absolutely pinned to the tile's top-right
                                     corner, unchanged). */}
-                                <StoryTitle>{entry.title}</StoryTitle>
+                                <StoryTitle>{safeStoryName(entry.title, entry.storyId) || entry.storyId.slice(0, 8)}</StoryTitle>
                                 {/* Row 2: cached-state indicator FIRST, then the
                                     status badges — "[Icon] [Chapters]" (the
                                     three-state glyph: saved / not-cached /
@@ -867,7 +868,7 @@ export const StorySidebar: React.FC = React.memo(() => {
                             <StoryItem {...itemProps} className={`sg-story-item${processingClass}`}>
                                 {/* Same two-row layout on the unselected
                                     variant: title row, then icon + badges. */}
-                                <StoryTitle>{entry.title}</StoryTitle>
+                                <StoryTitle>{safeStoryName(entry.title, entry.storyId) || entry.storyId.slice(0, 8)}</StoryTitle>
                                 <StoryTileMeta>
                                     {cachedIndicator}
                                     {chapterBadge && <Badge variant="neutral">{chapterBadge}</Badge>}
@@ -886,8 +887,8 @@ export const StorySidebar: React.FC = React.memo(() => {
                             onClick={() => void handleDelete(entry.storyId)}
                             disabled={deleting}
                             className="sg-danger"
-                            aria-label={`Delete story ${entry.title}`}
-                            title={`Delete story ${entry.title}`}
+                            aria-label={`Delete story ${safeStoryName(entry.title, entry.storyId) || entry.storyId.slice(0, 8)}`}
+                            title={`Delete story ${safeStoryName(entry.title, entry.storyId) || entry.storyId.slice(0, 8)}`}
                             data-testid={`story-delete-${entry.storyId}`}
                         >
                         <CloseIcon size={14} style={{ display: 'block' }} />

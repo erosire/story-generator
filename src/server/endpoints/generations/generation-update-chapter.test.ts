@@ -764,6 +764,41 @@ describe('generationUpdateChapter', () => {
         expect(updated.storyName).toBe('Updated Story Name');
     });
 
+    it('accepts a 255-character storyName and rejects 256 without any plotpoint mutation', async () => {
+        const storyId = `test-update-title-length-${Date.now()}`;
+        createdStoryIds.push(storyId);
+        const storyboardDir = getStoryboardDir(storyId);
+        fs.mkdirSync(storyboardDir, { recursive: true });
+        const plotpointPath = path.join(storyboardDir, 'plotpoint.json');
+        const original = {
+            storyId,
+            storyName: 'Original Name',
+            storyline: 'A test story.',
+            chapterCount: 1,
+            chapters: [{ number: '1', title: 'Chapter One', plotpoints: ['Plot A'] }]
+        };
+        fs.writeFileSync(plotpointPath, JSON.stringify(original, null, 2), 'utf-8');
+
+        const boundaryTitle = 'N'.repeat(255);
+        const accepted = await generationUpdateChapter(
+            mockContext,
+            createMockParameters(storyId, { storyName: boundaryTitle }),
+            { root: projectRoot }
+        );
+        expect(accepted.status).toBe(200);
+        expect(JSON.parse(fs.readFileSync(plotpointPath, 'utf-8')).storyName).toBe(boundaryTitle);
+
+        const beforeRejectedWrite = fs.readFileSync(plotpointPath, 'utf-8');
+        const rejected = await generationUpdateChapter(
+            mockContext,
+            createMockParameters(storyId, { storyName: 'N'.repeat(256), expandChapterIndex: 0 }),
+            { root: projectRoot }
+        );
+        expect(rejected.status).toBe(400);
+        expect(rejected.response).toEqual({ error: 'storyName must be 255 characters or fewer' });
+        expect(fs.readFileSync(plotpointPath, 'utf-8')).toBe(beforeRejectedWrite);
+    });
+
     it('should update storyName AND start chapter re-expansion when both are provided', async () => {
         const storyId = `test-update-both-${Date.now()}`;
         createdStoryIds.push(storyId);
@@ -952,6 +987,95 @@ describe('generationUpdateChapter', () => {
             'utf-8'
         );
     };
+
+    it('sanitizes legacy titles while propagating re-expansion context', async () => {
+        const storyId = `test-reexpand-legacy-propagation-${Date.now()}`;
+        createdStoryIds.push(storyId);
+        const storyboardDir = getStoryboardDir(storyId);
+        const chapterDir = path.join(storyboardDir, 'chapter');
+        fs.mkdirSync(chapterDir, { recursive: true });
+        const overlongTitle = 'p'.repeat(256);
+        fs.writeFileSync(
+            path.join(storyboardDir, 'plotpoint.json'),
+            JSON.stringify({
+                storyId,
+                storyline: 'A sci-fi adventure.',
+                chapterCount: 2,
+                chapters: [
+                    { number: '1', title: 'One', plotpoints: ['Plot one'] },
+                    { number: '2', title: 'Two', plotpoints: ['Plot two'] }
+                ]
+            }),
+            'utf-8'
+        );
+        fs.writeFileSync(
+            path.join(chapterDir, 'chapter-001.json'),
+            JSON.stringify({
+                storyId,
+                chapterNumber: '1',
+                chapterIndex: 0,
+                title: 'One',
+                plotpoints: ['Plot one'],
+                context: { appending: ['> 1: One'], request: '> Expand the chapter "1: One"' },
+                revisions: []
+            }),
+            'utf-8'
+        );
+        fs.writeFileSync(
+            path.join(chapterDir, 'chapter-002.json'),
+            JSON.stringify({
+                storyId,
+                chapterNumber: '2',
+                chapterIndex: 1,
+                title: overlongTitle,
+                plotpoints: ['Plot two'],
+                context: {
+                    appending: ['> 1: One', `> 2: ${overlongTitle}`],
+                    request: `> Expand the chapter "2: ${overlongTitle}"`
+                },
+                revisions: [{ content: 'already expanded', wordCount: 2, generationTimeMs: 10 }]
+            }),
+            'utf-8'
+        );
+        fs.writeFileSync(
+            path.join(chapterDir, 'chapter-002.md'),
+            `## ${overlongTitle}\n\nalready expanded`,
+            'utf-8'
+        );
+        const format = vi.fn().mockResolvedValue({
+            response: { title: 'Re-Expanded Chapter', content: 'word '.repeat(3500) }
+        });
+        const mockClient: any = {
+            system: vi.fn(),
+            user: vi.fn(),
+            assistant: vi.fn(),
+            messages: [],
+            format,
+            structure: vi.fn()
+        };
+        mockClient.clone = vi.fn(() => mockClient);
+        vi.mocked(CLIENT.clone).mockReturnValue(mockClient);
+
+        const result = await generationUpdateChapter(
+            mockContext,
+            createMockParameters(storyId, { expandChapterIndex: 0 }),
+            { root: projectRoot }
+        );
+        expect(result.status).toBe(200);
+        const nextJsonPath = path.join(chapterDir, 'chapter-002.json');
+        await vi.waitFor(() => {
+            expect(JSON.parse(fs.readFileSync(nextJsonPath, 'utf-8')).title).toBe('Chapter 2');
+        });
+
+        const propagated = JSON.parse(fs.readFileSync(nextJsonPath, 'utf-8'));
+        expect(propagated.title).toBe('Chapter 2');
+        expect(propagated.context.request).toBe('> Expand the chapter "2: Chapter 2"');
+        expect(propagated.context.appending[1]).toBe('> 2: Chapter 2');
+        expect(JSON.stringify(propagated)).not.toContain(overlongTitle);
+        expect(fs.readFileSync(path.join(chapterDir, 'chapter-002.md'), 'utf-8')).toBe(
+            '## Chapter 2\n\nalready expanded'
+        );
+    }, 30000);
 
     it('should retry chapter re-expansion after a startup timeout stall and log the timeout error', async () => {
         vi.useFakeTimers();
@@ -1697,6 +1821,41 @@ describe('generationUpdateChapter', () => {
             expect(plotpoint.chapterCompleted).toBe(1);
         });
 
+        it('sanitizes a legacy payload title in JSON, markdown, context, and the response', async () => {
+            const storyId = `test-delete-legacy-title-${Date.now()}`;
+            seedExpandedChapter(storyId, 1, TWO_REVISIONS);
+            const overlongTitle = 'd'.repeat(256);
+            const chapterDir = path.join(getStoryboardDir(storyId), 'chapter');
+            const chapterJsonPath = path.join(chapterDir, 'chapter-001.json');
+            const payload = JSON.parse(fs.readFileSync(chapterJsonPath, 'utf-8'));
+            payload.chapterNumber = '17';
+            payload.title = overlongTitle;
+            payload.context.request = `> Expand the chapter "17: ${overlongTitle}"`;
+            payload.context.appending[0] = `> 17: ${overlongTitle}`;
+            fs.writeFileSync(chapterJsonPath, JSON.stringify(payload, null, 2), 'utf-8');
+            fs.writeFileSync(
+                path.join(chapterDir, 'chapter-001.md'),
+                `## ${overlongTitle}\n\nSecond pass content`,
+                'utf-8'
+            );
+
+            const result = await generationUpdateChapter(
+                mockContext,
+                createMockParameters(storyId, { deleteChapterIndex: 0, deleteChapterRevisionIndex: 0 }),
+                { root: projectRoot }
+            );
+
+            expect(result.status).toBe(200);
+            expect(result.response.chapterNumber).toBe('17');
+            expect(result.response.title).toBe('Chapter 17');
+            const updatedPayload = JSON.parse(fs.readFileSync(chapterJsonPath, 'utf-8'));
+            expect(updatedPayload.title).toBe('Chapter 17');
+            expect(JSON.stringify(updatedPayload)).not.toContain(overlongTitle);
+            expect(fs.readFileSync(path.join(chapterDir, 'chapter-001.md'), 'utf-8')).toBe(
+                '## Chapter 17\n\nSecond pass content'
+            );
+        });
+
         it('advances plotpoint mtime when revision deletion does not rewrite plotpoint JSON', async () => {
             const storyId = `test-delete-mtime-${Date.now()}`;
             seedExpandedChapter(storyId, 1, TWO_REVISIONS);
@@ -2041,6 +2200,136 @@ describe('generationUpdateChapter', () => {
                 '> 3: The End\n\n- Resolution'
             ]);
             expect(fs.existsSync(path.join(chapterDir, 'chapter-001.md'))).toBe(false);
+        });
+
+        it('sanitizes shifted payload and markdown titles after chapter removal', async () => {
+            const storyId = `test-remove-legacy-markdown-${Date.now()}`;
+            seedThreeChapterStory(storyId);
+            const overlongTitle = 'r'.repeat(256);
+            const chapterDir = path.join(getStoryboardDir(storyId), 'chapter');
+            const shiftedJsonPath = path.join(chapterDir, 'chapter-003.json');
+            const payload = JSON.parse(fs.readFileSync(shiftedJsonPath, 'utf-8'));
+            payload.title = overlongTitle;
+            fs.writeFileSync(shiftedJsonPath, JSON.stringify(payload, null, 2), 'utf-8');
+            fs.writeFileSync(
+                path.join(chapterDir, 'chapter-003.md'),
+                `## ${overlongTitle}\n\nshifted body`,
+                'utf-8'
+            );
+            const storyboardDir = getStoryboardDir(storyId);
+            const plotpointJsonPath = path.join(storyboardDir, 'plotpoint.json');
+            const plotpoint = JSON.parse(fs.readFileSync(plotpointJsonPath, 'utf-8'));
+            plotpoint.chapters[2].title = overlongTitle;
+            fs.writeFileSync(plotpointJsonPath, JSON.stringify(plotpoint, null, 2), 'utf-8');
+            fs.writeFileSync(
+                path.join(storyboardDir, 'plotpoint.md'),
+                `> 1: The Beginning\n\n- Opening scene\n\n---\n\n> 2: The Middle\n\n- Conflict rises\n\n---\n\n> 3: ${overlongTitle}\n\n- Resolution`,
+                'utf-8'
+            );
+
+            const result = await generationUpdateChapter(
+                mockContext,
+                createMockParameters(storyId, { removeChapterIndex: 1 }),
+                { root: projectRoot }
+            );
+
+            expect(result.status).toBe(200);
+            const shifted = JSON.parse(fs.readFileSync(path.join(chapterDir, 'chapter-002.json'), 'utf-8'));
+            expect(shifted.chapterNumber).toBe('2');
+            expect(shifted.title).toBe('Chapter 2');
+            expect(fs.readFileSync(path.join(chapterDir, 'chapter-002.md'), 'utf-8')).toBe(
+                '## Chapter 2\n\nshifted body'
+            );
+            expect(fs.existsSync(path.join(chapterDir, 'chapter-003.md'))).toBe(false);
+            const updatedPlotpoint = JSON.parse(fs.readFileSync(plotpointJsonPath, 'utf-8'));
+            expect(updatedPlotpoint.chapters).toEqual([
+                { number: '1', title: 'The Beginning', plotpoints: ['Opening scene'] },
+                { number: '2', title: 'Chapter 2', plotpoints: ['Resolution'] }
+            ]);
+            expect(fs.readFileSync(path.join(storyboardDir, 'plotpoint.md'), 'utf-8')).toBe(
+                '> 1: The Beginning\n\n- Opening scene\n\n---\n\n> 2: Chapter 2\n\n- Resolution'
+            );
+        });
+
+        it('sanitizes earlier and shifted remaining chapters after removal', async () => {
+            const storyId = `test-remove-all-legacy-titles-${Date.now()}`;
+            seedThreeChapterStory(storyId);
+            const storyboardDir = getStoryboardDir(storyId);
+            const chapterDir = path.join(storyboardDir, 'chapter');
+            const earlierTitle = 'e'.repeat(256);
+            const removedTitle = 'm'.repeat(256);
+            const shiftedTitle = 's'.repeat(256);
+
+            const earlierJsonPath = path.join(chapterDir, 'chapter-001.json');
+            const earlier = JSON.parse(fs.readFileSync(earlierJsonPath, 'utf-8'));
+            earlier.title = earlierTitle;
+            earlier.result = { title: earlierTitle, content: 'earlier result' };
+            earlier.context.request = `> Expand the chapter "1: ${earlierTitle}"`;
+            earlier.context.appending[0] = `> 1: ${earlierTitle}`;
+            earlier.context.appending[1] = `> 2: ${removedTitle}`;
+            fs.writeFileSync(earlierJsonPath, JSON.stringify(earlier, null, 2), 'utf-8');
+            fs.writeFileSync(
+                path.join(chapterDir, 'chapter-001.md'),
+                `## ${earlierTitle}\n\nearlier body`,
+                'utf-8'
+            );
+
+            const removedJsonPath = path.join(chapterDir, 'chapter-002.json');
+            const removed = JSON.parse(fs.readFileSync(removedJsonPath, 'utf-8'));
+            removed.title = removedTitle;
+            fs.writeFileSync(removedJsonPath, JSON.stringify(removed, null, 2), 'utf-8');
+
+            const shiftedJsonPath = path.join(chapterDir, 'chapter-003.json');
+            const shifted = JSON.parse(fs.readFileSync(shiftedJsonPath, 'utf-8'));
+            shifted.title = shiftedTitle;
+            shifted.context.request = `> Expand the chapter "3: ${shiftedTitle}"`;
+            shifted.context.appending[2] = `> 3: ${shiftedTitle}`;
+            fs.writeFileSync(shiftedJsonPath, JSON.stringify(shifted, null, 2), 'utf-8');
+            fs.writeFileSync(
+                path.join(chapterDir, 'chapter-003.md'),
+                `## ${shiftedTitle}\n\nshifted body`,
+                'utf-8'
+            );
+
+            const plotpointJsonPath = path.join(storyboardDir, 'plotpoint.json');
+            const plotpoint = JSON.parse(fs.readFileSync(plotpointJsonPath, 'utf-8'));
+            plotpoint.chapters[0].title = earlierTitle;
+            plotpoint.chapters[1].title = removedTitle;
+            plotpoint.chapters[2].title = shiftedTitle;
+            fs.writeFileSync(plotpointJsonPath, JSON.stringify(plotpoint, null, 2), 'utf-8');
+
+            const result = await generationUpdateChapter(
+                mockContext,
+                createMockParameters(storyId, { removeChapterIndex: 1 }),
+                { root: projectRoot }
+            );
+            expect(result.status).toBe(200);
+
+            const earlierAfter = JSON.parse(fs.readFileSync(earlierJsonPath, 'utf-8'));
+            expect(earlierAfter.title).toBe('Chapter 1');
+            expect(earlierAfter.result).toEqual({ title: 'Chapter 1', content: 'earlier result' });
+            expect(earlierAfter.revisions).toEqual([]);
+            expect(earlierAfter.context.request).toBe('> Expand the chapter "1: Chapter 1"');
+            expect(earlierAfter.context.appending[0]).toBe('> 1: Chapter 1');
+            expect(earlierAfter.context.appending[1]).toBe('> 2: Chapter 2');
+            expect(earlierAfter.context.appending[2]).toBe('> 3: The End\n\n- Resolution');
+            expect(fs.readFileSync(path.join(chapterDir, 'chapter-001.md'), 'utf-8')).toBe(
+                '## Chapter 1\n\nearlier body'
+            );
+
+            const shiftedAfter = JSON.parse(fs.readFileSync(path.join(chapterDir, 'chapter-002.json'), 'utf-8'));
+            expect(shiftedAfter.title).toBe('Chapter 2');
+            expect(shiftedAfter.chapterNumber).toBe('2');
+            expect(shiftedAfter.context.request).toBe('> Expand the chapter "3: Chapter 2"');
+            expect(shiftedAfter.context.appending[1]).toBe('> 3: Chapter 2');
+            expect(fs.readFileSync(path.join(chapterDir, 'chapter-002.md'), 'utf-8')).toBe(
+                '## Chapter 2\n\nshifted body'
+            );
+            const updatedPlotpoint = JSON.parse(fs.readFileSync(plotpointJsonPath, 'utf-8'));
+            expect(updatedPlotpoint.chapters.map((chapter: any) => chapter.title)).toEqual([
+                'Chapter 1',
+                'Chapter 2'
+            ]);
         });
 
         it('decrements completion when removing a timestamp-less legacy finalized chapter', async () => {

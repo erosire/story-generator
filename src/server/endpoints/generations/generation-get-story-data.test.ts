@@ -182,6 +182,57 @@ describe('generationGetStoryData', () => {
         expect(result.response.meta.createdAt).toBe('2026-07-01T10:00:00.000Z');
     });
 
+    it('returns a safe fallback for legacy overlong chapter titles without mutating storage', async () => {
+        const storyId = `test-get-story-title-length-${Date.now()}`;
+        createdStoryIds.push(storyId);
+        const storyboardDir = getStoryboardDir(storyId);
+        fs.mkdirSync(storyboardDir, { recursive: true });
+        const overlongTitle = 'x'.repeat(256);
+        const overlongStoryName = 'S'.repeat(256);
+        const plotpointPath = path.join(storyboardDir, 'plotpoint.json');
+        fs.writeFileSync(
+            plotpointPath,
+            JSON.stringify({
+                storyId,
+                storyName: overlongStoryName,
+                storyline: 'Legacy title fixture',
+                chapterCount: 2,
+                createdAt: '2026-07-01T10:00:00.000Z',
+                chapters: [
+                    { number: '7', title: overlongTitle, plotpoints: ['p1'] },
+                    { number: '8', title: 'Valid title', plotpoints: ['p2'] }
+                ]
+            }),
+            'utf-8'
+        );
+
+        const result = await generationGetStoryData(mockContext, createMockParameters(storyId), { root: projectRoot });
+
+        expect(result.status).toBe(200);
+        expect(result.response.chapters).toEqual([
+            {
+                chapterNumber: '7',
+                chapterIndex: 0,
+                title: 'Chapter 7',
+                plotpoints: ['p1'],
+                expanded: false,
+                canReExpand: false
+            },
+            {
+                chapterNumber: '8',
+                chapterIndex: 1,
+                title: 'Valid title',
+                plotpoints: ['p2'],
+                expanded: false,
+                canReExpand: false
+            }
+        ]);
+        expect(result.response.meta.storyName).toBe(storyId.slice(0, 8));
+        const stored = JSON.parse(fs.readFileSync(plotpointPath, 'utf-8'));
+        expect(stored.chapters[0].title).toBe(overlongTitle);
+        expect(stored.storyName).toBe(overlongStoryName);
+    });
+
     it('projects stored plotpoint and revision models while omitting legacy fields', async () => {
         const storyId = `test-get-story-models-${Date.now()}`;
         createdStoryIds.push(storyId);

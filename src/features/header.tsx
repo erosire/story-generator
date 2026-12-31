@@ -36,6 +36,7 @@ import { styled, theme } from '../styles';
 import { StoryStoreProvider, useStoryStore, setClientId, type StoryStore } from '../context';
 import { updateStoryMeta, fetchClientOptions } from '../api';
 import { Dialog, Input } from '../components';
+import { isTitleTooLong, MAX_TITLE_LENGTH, safeStoryName } from '../titleValidation';
 
 // Toggle button — hamburger icon that opens/closes the sidebar.
 // Flat Design: outlined square with solid surface + crisp hairline border.
@@ -215,7 +216,7 @@ export const HeaderControls: React.FC<{
 
     const openRename = React.useCallback(() => {
         if (!selected) return;
-        setRenameValue(selected.storyName || selected.title || '');
+        setRenameValue(safeStoryName(selected.storyName || selected.title, selected.storyId) || '');
         setRenaming(true);
     }, [selected]);
 
@@ -225,14 +226,17 @@ export const HeaderControls: React.FC<{
     }, []);
 
     const handleRename = React.useCallback(async () => {
-        if (!selected || !renameValue.trim()) return;
+        const trimmedRename = renameValue.trim();
+        // The native maxLength prevents typing overflow; this guard also covers
+        // programmatic changes and pasted values in non-browser callers.
+        if (!selected || !trimmedRename || isTitleTooLong(trimmedRename)) return;
         try {
             // Every payload carries the currently selected clientId so the
             // server's per-request client selection stays uniform across
             // operations (metadata-only PATCHes don't invoke the LLM, but the
             // payload shape stays consistent for the UI contract).
             await updateStoryMeta(store.config.baseUrl, selected.storyId, {
-                storyName: renameValue.trim(),
+                storyName: trimmedRename,
                 clientId: store.config.clientId
             });
             // Rename is a user action — bump the ordering timestamp so the
@@ -243,8 +247,8 @@ export const HeaderControls: React.FC<{
                     e.storyId === selected.storyId
                         ? {
                               ...e,
-                              storyName: renameValue.trim(),
-                              title: renameValue.trim(),
+                              storyName: trimmedRename,
+                              title: trimmedRename,
                               // The PATCH rewrites plotpoint.json server-side, so
                               // our cached `data` (which still carries the OLD
                               // storyName in its meta) is now behind the server.
@@ -292,7 +296,7 @@ export const HeaderControls: React.FC<{
                 className={selected ? 'sg-title-action' : undefined}
                 title={selected ? 'Click to rename' : undefined}
             >
-                {selected?.storyName || selected?.title || 'Story Generator'}
+                {safeStoryName(selected?.storyName || selected?.title, selected?.storyId) || 'Story Generator'}
             </HeaderTitle>
 
             {/* The selected-model label sets the exact display width; the
@@ -331,6 +335,7 @@ export const HeaderControls: React.FC<{
                         onChange={(e) => setRenameValue(e.target.value)}
                         onKeyDown={handleRenameKeyDown}
                         placeholder="Enter story name"
+                        maxLength={MAX_TITLE_LENGTH}
                         data-testid="rename-input"
                         id="rename-input"
                         // EXACT class contract (App.test.tsx:492 asserts
@@ -342,7 +347,11 @@ export const HeaderControls: React.FC<{
                     <Dialog.CancelButton onClick={closeRename} data-testid="rename-cancel">
                         Cancel
                     </Dialog.CancelButton>
-                    <Dialog.ConfirmButton onClick={handleRename} disabled={!renameValue.trim()} data-testid="rename-confirm">
+                    <Dialog.ConfirmButton
+                        onClick={handleRename}
+                        disabled={!renameValue.trim() || isTitleTooLong(renameValue.trim())}
+                        data-testid="rename-confirm"
+                    >
                         Rename
                     </Dialog.ConfirmButton>
                 </Dialog.Footer>

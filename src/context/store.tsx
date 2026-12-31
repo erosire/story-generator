@@ -36,6 +36,7 @@ import React, { createContext, useContext, useState, useCallback, useEffect, use
 import { LOCAL_AREA_NETWORK_STORYBOARD_PORT, resolveStoryboardApiHostName } from '../config';
 import { deleteStory as deleteStoryApi, type ActiveJob, type StoryMeta } from '../api';
 import { storyCacheGet, storyCacheSet, storyCacheFingerprint } from './storyCache';
+import { safeStoryName } from '../titleValidation';
 
 type StoryRecencyFields = {
     createdDate?: string;
@@ -451,8 +452,8 @@ export const mergeServerStoryList = (
         if (existing) {
             return {
                 ...existing,
-                storyName: meta.storyName,
-                title: meta.storyName || existing.title,
+                storyName: safeStoryName(meta.storyName, meta.storyId),
+                title: safeStoryName(meta.storyName || existing.title, meta.storyId),
                 chapterRequested: meta.chapterRequested,
                 chapterCompleted: meta.chapterCompleted,
                 createdDate: meta.createdDate || existing.createdDate,
@@ -504,8 +505,8 @@ export const mergeServerStoryList = (
         return {
             id: -(Date.now() + index + 1),
             storyId: meta.storyId,
-            storyName: meta.storyName,
-            title: meta.storyName || meta.storyId.slice(0, 8),
+            storyName: safeStoryName(meta.storyName, meta.storyId),
+            title: safeStoryName(meta.storyName, meta.storyId) || meta.storyId.slice(0, 8),
             storyline: '',
             chapterRequested: meta.chapterRequested,
             chapterCompleted: meta.chapterCompleted,
@@ -534,7 +535,13 @@ export const mergeServerStoryList = (
     // live-job confirmation, and the next list sync re-establishes it.
     const cacheOnlyEntries: StoryEntry[] = prev.records
         .filter((r) => !serverIds.has(r.storyId))
-        .map((r) => ({ ...r, missingFromServer: true, serverProcessing: false }));
+        .map((r) => ({
+            ...r,
+            storyName: safeStoryName(r.storyName, r.storyId),
+            title: safeStoryName(r.title, r.storyId),
+            missingFromServer: true,
+            serverProcessing: false
+        }));
 
     const records = [...serverEntries, ...cacheOnlyEntries];
 

@@ -83,6 +83,17 @@ import { Badge, Button, Collapsible, Dialog, IconButton, Input, NumberInput, Tex
 import { getExpandedChapters, setExpandedChapters } from '../context/store';
 // Clipboard helpers for the action bar's Copy action (see clipboard.ts).
 import { collectStoryPlotpoints, copyTextToClipboard } from './clipboard';
+import { safeChapterTitle, safeForkStoryTitle, safeStoryName } from '../titleValidation';
+
+// Keep cached metadata as safe as the chapters while preserving all other
+// story metadata fields and the existing null/undefined behavior.
+const sanitizeStoryMeta = (meta: any, storyId: string): any => {
+    if (!meta || typeof meta !== 'object') return meta;
+    return {
+        ...meta,
+        ...(meta.storyName ? { storyName: safeStoryName(meta.storyName, storyId) } : {})
+    };
+};
 
 // Empty-state placeholder shown when no story is selected. Modern: monospace
 // "drawing" glyph + elevated typography for a calm centered hero state.
@@ -779,7 +790,7 @@ export const StoryContent: React.FC = React.memo(() => {
             if (!selected?.storyId) return;
 
             const newStoryId = `fork-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-            const newTitle = `fork-${selected.storyName || selected.storyId.slice(0, 8)}`;
+            const newTitle = safeForkStoryTitle(selected.storyName, selected.storyId);
 
             try {
                 const result = await createNewStory(
@@ -795,7 +806,7 @@ export const StoryContent: React.FC = React.memo(() => {
                     const newEntry = {
                         id: Date.now(),
                         storyId: result.storyId,
-                        storyName: selected.storyName,
+                        storyName: safeStoryName(selected.storyName, selected.storyId),
                         title: newTitle,
                         storyline: selected.storyline,
                         chapterRequested: selected.chapterRequested,
@@ -1190,7 +1201,13 @@ export const StoryContent: React.FC = React.memo(() => {
                         e.id === entryId
                             ? {
                                   ...e,
-                                  data: { chapters: result.data.chapters, meta: result.data.meta },
+                                  data: {
+                                      chapters: result.data.chapters.map((ch: any, index: number) => ({
+                                          ...ch,
+                                          title: safeChapterTitle(ch.title, ch.chapterNumber || index + 1)
+                                      })),
+                                      meta: sanitizeStoryMeta(result.data.meta, storyId)
+                                  },
                                   storyline: result.data.meta?.storyline ?? e.storyline,
                                   missingFromServer: false,
                                   // Static-memory sync: adopt the server's
@@ -1205,7 +1222,10 @@ export const StoryContent: React.FC = React.memo(() => {
                                       : {}),
                                   dataStale: false,
                                   ...(result.data.meta?.storyName
-                                      ? { storyName: result.data.meta.storyName, title: result.data.meta.storyName }
+                                      ? {
+                                            storyName: safeStoryName(result.data.meta.storyName, storyId),
+                                            title: safeStoryName(result.data.meta.storyName, storyId)
+                                        }
                                       : {})
                               }
                             : e
@@ -1323,13 +1343,22 @@ export const StoryContent: React.FC = React.memo(() => {
                     e.id === entryId
                         ? {
                               ...e,
-                              data: { chapters: data.chapters, meta: data.meta },
+                              data: {
+                                  chapters: (Array.isArray(data.chapters) ? data.chapters : []).map((ch: any, index: number) => ({
+                                      ...ch,
+                                      title: safeChapterTitle(ch.title, ch.chapterNumber || index + 1)
+                                  })),
+                                  meta: sanitizeStoryMeta(data.meta, storyId)
+                              },
                               storyline: data.meta?.storyline ?? e.storyline,
                               missingFromServer: false,
                               ...(data.meta?.lastUpdatedAt ? { lastUpdatedAt: data.meta.lastUpdatedAt } : {}),
                               dataStale: false,
                               ...(data.meta?.storyName
-                                  ? { storyName: data.meta.storyName, title: data.meta.storyName }
+                                  ? {
+                                        storyName: safeStoryName(data.meta.storyName, storyId),
+                                        title: safeStoryName(data.meta.storyName, storyId)
+                                    }
                                   : {})
                           }
                         : e
@@ -1535,7 +1564,7 @@ export const StoryContent: React.FC = React.memo(() => {
     const handleCopyPlotpoints = React.useCallback(async () => {
         // Story title for the "[Story title]" header — the same resolution
         // the header bar uses for the display name.
-        const storyTitle = selected?.storyName || selected?.title || selected?.storyId || '';
+        const storyTitle = safeStoryName(selected?.storyName || selected?.title, selected?.storyId) || selected?.storyId || '';
         const text = collectStoryPlotpoints(data?.chapters, storyTitle);
         if (!text) return;
         const copied = await copyTextToClipboard(text);
@@ -1720,7 +1749,7 @@ export const StoryContent: React.FC = React.memo(() => {
             <PendingSubmitHint data-testid="content-pending-submit">
                 Enter a storyline and chapter count in the field below, then click
                 "Generate" to start generation for story{' '}
-                <HintCode>{selected.storyName || selected.storyId}</HintCode>.
+                <HintCode>{safeStoryName(selected.storyName, selected.storyId) || selected.storyId}</HintCode>.
                 {selected.error && (
                     <HintErrorLine>
                         Last error: {selected.error}
@@ -1827,7 +1856,7 @@ export const StoryContent: React.FC = React.memo(() => {
                         data-testid={`chapter-${i}`}
                         title={
                             <span style={{ fontSize: theme.fontSize.lg, color: theme.text, fontWeight: 500 }}>
-                                Chapter {i + 1}{ch.title ? `: ${ch.title}` : ''}
+                                Chapter {i + 1}{ch.title ? `: ${safeChapterTitle(ch.title, ch.chapterNumber || i + 1)}` : ''}
                             </span>
                         }
                         headerExtra={<ChapterMeta chapter={ch} />}
@@ -1843,7 +1872,12 @@ export const StoryContent: React.FC = React.memo(() => {
                                     defaultOpen={!ch.expanded}
                                     testId={`chapter-${i}-plotpoints`}
                                     model={ch.model}
-                                    onDeleteChapter={() => openRemoveDialogue(ch.chapterIndex, ch.title)}
+                                    onDeleteChapter={() =>
+                                        openRemoveDialogue(
+                                            ch.chapterIndex,
+                                            safeChapterTitle(ch.title, ch.chapterNumber || ch.chapterIndex + 1)
+                                        )
+                                    }
                                     deleteDisabled={removeState.isRemoving && removeState.chapterIndex === ch.chapterIndex}
                                 />
                             ) : null}
@@ -2086,7 +2120,7 @@ export const StoryContent: React.FC = React.memo(() => {
                 the old mid-flight close guard. */}
             <Dialog
                 open={appendState.isOpen}
-                title={`Append Chapters to ${selected.storyName || selected.storyId}`}
+                title={`Append Chapters to ${safeStoryName(selected.storyName, selected.storyId) || selected.storyId}`}
                 dismissable={!appendState.isSubmitting}
                 onClose={closeAppendDialogue}
                 testId="append-dialog"
@@ -2199,7 +2233,7 @@ export const StoryContent: React.FC = React.memo(() => {
                 click / Cancel abort (no request sent). */}
             <Dialog
                 open={removeState.isOpen}
-                title={`Remove Chapter ${removeState.chapterIndex + 1}${removeState.title ? `: ${removeState.title}` : ''}`}
+                title={`Remove Chapter ${removeState.chapterIndex + 1}${removeState.title ? `: ${safeChapterTitle(removeState.title, removeState.chapterIndex + 1)}` : ''}`}
                 dismissable={!removeState.isRemoving}
                 onClose={closeRemoveDialogue}
                 testId="remove-chapter-dialog"

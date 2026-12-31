@@ -463,6 +463,7 @@ components:
           example: 0
         title:
           type: string
+          maxLength: 255
           description: The chapter title
           example: The Arrival
         plotpoints:
@@ -538,6 +539,7 @@ components:
       properties:
         title:
           type: string
+          maxLength: 255
           description: The chapter title at the time of this expansion.
           example: The Arrival
         content:
@@ -681,6 +683,7 @@ components:
           example: a1b2c3d4-e5f6-7890-abcd-ef1234567890
         storyName:
           type: string
+          maxLength: 255
           description: Optional human-readable name for the story
           example: My Sci-Fi Story
         chapterRequested:
@@ -738,9 +741,10 @@ components:
       properties:
         storyName:
           type: string
+          maxLength: 255
           description: >-
             New name for the story. Updates storyName in plotpoint.json.
-            Must be a non-empty string if provided.
+            Must be a non-empty string if provided and no longer than 255 characters.
           example: My Renamed Story
         expandChapterIndex:
           type: integer
@@ -846,6 +850,7 @@ components:
           example: a1b2c3d4-e5f6-7890-abcd-ef1234567890
         storyName:
           type: string
+          maxLength: 255
           description: The updated story name (if storyName was provided in the request)
           example: My Renamed Story
         expandChapterIndex:
@@ -890,6 +895,7 @@ components:
           example: '3'
         title:
           type: string
+          maxLength: 255
           description: The current title of the chapter being re-expanded or rewritten
           example: The Discovery
         message:
